@@ -1,0 +1,29 @@
+{
+  "name": "callseq",
+  "displayName": "Call Sequence",
+  "description": "Draws a sequence diagram of everything a Go function calls",
+  "version": "0.1.0",
+  "publisher": "yeshwanth",
+  "private": true,
+  "engines": { "vscode": "^1.100.0" },
+  "categories": ["Visualization"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Reading a Go module runs the go command in it."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      { "command": "callseq.show", "title": "Show Call Sequence", "enablement": "editorLangId == go" }
+    ],
+    "menus": {
+      "editor/context": [
+        { "command": "callseq.show", "when": "editorLangId == go", "group": "navigation@9" }
+      ]
+    }
+  }
+}

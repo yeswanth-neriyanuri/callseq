@@ -14,7 +14,7 @@ import (
 
 const maxLabel = 70
 
-// diagram collects the lines of a Mermaid sequence diagram.
+// diagram collects the steps of a sequence diagram.
 type diagram struct {
 	src      *source
 	channels *channels
@@ -23,9 +23,9 @@ type diagram struct {
 	assumed  []string
 	home     *types.Package // whose names need no qualifier
 
-	lanes    map[string]string // the Mermaid id by the full name
+	lanes    map[string]int // the position in labels by the full name
 	labels   []string
-	out      []string
+	steps    []step
 	arrows   int
 	expanded map[*types.Func]int // the depth that was left when drawn
 	stack    []*types.Func
@@ -37,7 +37,7 @@ type diagram struct {
 
 func newDiagram(src *source, depth int, excluded *regexp.Regexp) *diagram {
 	return &diagram{src: src, channels: findChannels(src), maxDepth: depth, excluded: excluded,
-		lanes: map[string]string{}, expanded: map[*types.Func]int{}, hasCalls: map[*types.Func]bool{},
+		lanes: map[string]int{}, expanded: map[*types.Func]int{}, hasCalls: map[*types.Func]bool{},
 		literals: map[*types.Var]bool{}}
 }
 
@@ -54,18 +54,9 @@ func (d *diagram) assume(names []string) error {
 	return nil
 }
 
-func (d *diagram) draw(entry *types.Func) string {
+func (d *diagram) draw(entry *types.Func) {
 	d.home = entry.Pkg()
-	d.call(d.lane("", "Caller"), target{fn: entry}, 0, false)
-	var text strings.Builder
-	text.WriteString("sequenceDiagram\n  autonumber\n")
-	for i, label := range d.labels {
-		fmt.Fprintf(&text, "  participant p%d as %s\n", i, escape(label))
-	}
-	for _, line := range d.out {
-		text.WriteString("  " + line + "\n")
-	}
-	return text.String()
+	d.call(d.lane("", "Caller"), target{fn: entry}, 0, false, entry.Pos())
 }
 
 // target is what a call reaches: a function with a body, or an interface's method and the
@@ -120,45 +111,46 @@ func (d *diagram) isExcluded(fn *types.Func) bool {
 }
 
 // call draws the arrow for a call and, depth permitting, the calls that its body makes.
-func (d *diagram) call(from string, t target, depth int, async bool) {
+func (d *diagram) call(from int, t target, depth int, async bool, site token.Pos) {
 	to := d.laneOf(t.fn)
 	remaining := d.maxDepth - depth - 1
 	seen, wasDrawn := d.expanded[t.fn]
-	suffix, expand := "", false
+	drawn := step{Kind: "call", From: from, To: to, Text: t.fn.Name() + "()", Async: async,
+		Site: d.src.place(site), Target: d.src.place(t.fn.Pos())}
+	expand := false
 	switch f := d.src.bodies[t.fn]; {
 	case f == nil:
-		suffix = d.choices(t)
+		drawn.Detail, drawn.Choices = d.choices(t)
 	case f.decl.Body == nil:
-		suffix = " [no Go code]"
+		drawn.Detail = "no Go code"
 	case slices.Contains(d.stack, t.fn):
-		suffix = " [recursive]"
+		drawn.Detail = "recursive"
 	case !d.makesCalls(t.fn):
 	case wasDrawn && seen >= remaining:
-		suffix = " [shown above]"
+		drawn.Detail = "shown above"
 	case remaining <= 0:
-		suffix = " [more, raise -depth]"
+		drawn.Detail, drawn.More = "more, raise -depth", true
 	default:
 		expand = true
 	}
 
-	arrow, label := "->>", t.fn.Name()+"()"
 	if async {
-		arrow, label = "-)", "go "+label
+		drawn.Text = "go " + drawn.Text
 	}
 	d.arrows++
-	d.add(from + arrow + to + ": " + escape(label+suffix))
+	d.add(drawn)
 	if expand {
 		d.expanded[t.fn] = remaining
-		d.add("activate " + to)
+		d.add(step{Kind: "activate", From: to})
 		d.body(t.fn, to, depth, false)
-		d.add("deactivate " + to)
+		d.add(step{Kind: "deactivate", From: to})
 	}
 }
 
 // choices describes the implementations that a call was not followed into.
-func (d *diagram) choices(t target) string {
+func (d *diagram) choices(t target) (string, []string) {
 	if len(t.impls) == 0 {
-		return " [no implementation here]"
+		return "no implementation here", nil
 	}
 	var names []string
 	for _, impl := range t.impls {
@@ -167,22 +159,22 @@ func (d *diagram) choices(t target) string {
 	all := strings.Join(names, ", ")
 	d.undecided = append(d.undecided, receiver(t.fn)+"."+t.fn.Name()+": "+all)
 	if len(names) > 3 {
-		return fmt.Sprintf(" [%d implementations]", len(names))
+		return fmt.Sprintf("%d implementations", len(names)), names
 	}
-	return " [" + strings.Join(names, " or ") + "]"
+	return strings.Join(names, " or "), names
 }
 
 func (d *diagram) makesCalls(fn *types.Func) bool {
 	result, known := d.hasCalls[fn]
 	if !known {
-		result = len(d.capture(func() { d.body(fn, "", 0, true) })) > 0
+		result = len(d.capture(func() { d.body(fn, 0, 0, true) })) > 0
 		d.hasCalls[fn] = result
 	}
 	return result
 }
 
 // body adds the calls of a function; a probe only finds out whether there are any.
-func (d *diagram) body(fn *types.Func, self string, depth int, probe bool) {
+func (d *diagram) body(fn *types.Func, self int, depth int, probe bool) {
 	f := d.src.bodies[fn]
 	d.stack = append(d.stack, fn)
 	s := &scanner{diagram: d, info: f.info, self: self, depth: depth, probe: probe}
@@ -190,29 +182,29 @@ func (d *diagram) body(fn *types.Func, self string, depth int, probe bool) {
 	d.stack = d.stack[:len(d.stack)-1]
 }
 
-func (d *diagram) add(line string) { d.out = append(d.out, line) }
+func (d *diagram) add(s step) { d.steps = append(d.steps, s) }
 
-func (d *diagram) capture(action func()) []string {
-	saved := d.out
-	d.out = nil
+func (d *diagram) capture(action func()) []step {
+	saved := d.steps
+	d.steps = nil
 	action()
-	lines := d.out
-	d.out = saved
-	return lines
+	steps := d.steps
+	d.steps = saved
+	return steps
 }
 
-func (d *diagram) fragment(kind, label string, action func()) bool {
-	lines := d.capture(action)
-	if len(lines) == 0 {
+func (d *diagram) fragment(block, label string, site token.Pos, action func()) bool {
+	steps := d.capture(action)
+	if len(steps) == 0 {
 		return false
 	}
-	d.add(kind + " " + escape(shorten(label)))
-	d.out = append(d.out, lines...)
-	d.add("end")
+	d.add(step{Kind: "open", Block: block, Text: label, Site: d.src.place(site)})
+	d.steps = append(d.steps, steps...)
+	d.add(step{Kind: "end"})
 	return true
 }
 
-func (d *diagram) laneOf(fn *types.Func) string {
+func (d *diagram) laneOf(fn *types.Func) int {
 	pkg, name := fn.Pkg(), receiver(fn)
 	if name == "" {
 		return d.lane(pkg.Path(), "package "+pkg.Name())
@@ -224,12 +216,12 @@ func (d *diagram) laneOf(fn *types.Func) string {
 	return d.lane(pkg.Path()+"."+name, label)
 }
 
-func (d *diagram) lane(key, label string) string {
-	if d.lanes[key] == "" {
+func (d *diagram) lane(key, label string) int {
+	if _, known := d.lanes[key]; !known {
 		if slices.Contains(d.labels, label) {
 			label = key
 		}
-		d.lanes[key] = fmt.Sprintf("p%d", len(d.labels))
+		d.lanes[key] = len(d.labels)
 		d.labels = append(d.labels, label)
 	}
 	return d.lanes[key]
@@ -251,7 +243,7 @@ var escape = strings.NewReplacer("#", "#35;", ";", "#59;", "<", "#lt;", ">", "#g
 type scanner struct {
 	*diagram
 	info     *types.Info
-	self     string
+	self     int
 	depth    int
 	probe    bool
 	deferred []func()
@@ -264,18 +256,18 @@ func (s *scanner) function(body *ast.BlockStmt) {
 	s.scan(body)
 	deferred := s.deferred
 	s.deferred = outer
-	s.fragment("opt", "on return, deferred", func() {
+	s.fragment("opt", "on return, deferred", body.Rbrace, func() {
 		for _, run := range slices.Backward(deferred) {
 			run()
 		}
 	})
 }
 
-func (s *scanner) emit(t target, async bool) {
+func (s *scanner) emit(t target, async bool, site token.Pos) {
 	if s.probe {
-		s.add("call")
+		s.add(step{})
 	} else {
-		s.call(s.self, t, s.depth+1, async)
+		s.call(s.self, t, s.depth+1, async, site)
 	}
 }
 
@@ -291,10 +283,10 @@ func (s *scanner) scan(node ast.Node) {
 			run := s.prepare(n.Call)
 			s.goroutine(n.Call.Fun, func() { run(true) })
 		case *ast.FuncLit:
-			s.fragment("opt", "when the function is run", func() { s.function(n.Body) })
+			s.fragment("opt", "when the function is run", n.Pos(), func() { s.function(n.Body) })
 		case *ast.SendStmt:
 			s.scanAll(n.Chan, n.Value)
-			s.signal("send to", n.Chan)
+			s.signal("send to", n.Chan, n.Pos())
 		case *ast.UnaryExpr:
 			s.scan(n.X)
 			if n.Op == token.ARROW {
@@ -325,19 +317,19 @@ func (s *scanner) scan(node ast.Node) {
 			if n.Cond != nil {
 				label = types.ExprString(n.Cond)
 			}
-			s.fragment("loop", label, func() {
+			s.fragment("loop", label, n.Pos(), func() {
 				s.scanAll(n.Cond, n.Body, n.Post)
 			})
 		case *ast.RangeStmt:
 			s.scan(n.X)
 			if isChannel(s.info.TypeOf(n.X)) {
-				s.fragment("loop", "each received from "+types.ExprString(n.X), func() {
+				s.fragment("loop", "each received from "+types.ExprString(n.X), n.Pos(), func() {
 					s.origin("", n.X)
 					s.scan(n.Body)
 				})
 				return false
 			}
-			s.fragment("loop", "each of "+types.ExprString(n.X), func() { s.scan(n.Body) })
+			s.fragment("loop", "each of "+types.ExprString(n.X), n.Pos(), func() { s.scan(n.Body) })
 		case *ast.SwitchStmt:
 			s.scanAll(n.Init, n.Tag)
 			s.switchStmt(n)
@@ -369,7 +361,7 @@ func (s *scanner) assign(to, value ast.Expr) {
 		s.scan(value)
 		return
 	}
-	drawn := s.fragment("opt", "when "+id.Name+" is run", func() { s.function(literal.Body) })
+	drawn := s.fragment("opt", "when "+id.Name+" is run", literal.Pos(), func() { s.function(literal.Body) })
 	if v, ok := s.info.ObjectOf(id).(*types.Var); ok && drawn {
 		s.literals[v] = true
 	}
@@ -382,7 +374,7 @@ func (s *scanner) reference(n ast.Expr, id *ast.Ident) {
 		return
 	}
 	if t, ok := s.resolve(fn, s.receiverType(n)); ok {
-		s.fragment("opt", "when "+types.ExprString(n)+" is run", func() { s.emit(t, false) })
+		s.fragment("opt", "when "+types.ExprString(n)+" is run", n.Pos(), func() { s.emit(t, false, n.Pos()) })
 	}
 }
 
@@ -406,7 +398,7 @@ func (s *scanner) prepare(call *ast.CallExpr) func(async bool) {
 		}
 		return func(bool) {
 			if isClose(s.info, call) {
-				s.signal("close", call.Args[0])
+				s.signal("close", call.Args[0], call.Pos())
 			}
 		}
 	}
@@ -440,7 +432,7 @@ func (s *scanner) prepare(call *ast.CallExpr) func(async bool) {
 		switch callee := callee.(type) {
 		case *types.Func:
 			if t, ok := s.resolve(callee, s.receiverType(fun)); ok {
-				s.emit(t, async)
+				s.emit(t, async, call.Pos())
 			}
 			if name := callee.FullName(); len(callbacks) == 1 && (name == "(*sync.WaitGroup).Go" ||
 				name == "(*golang.org/x/sync/errgroup.Group).Go") {
@@ -449,7 +441,8 @@ func (s *scanner) prepare(call *ast.CallExpr) func(async bool) {
 			}
 		case *types.Var:
 			if s.literals[callee] && !s.probe {
-				s.add(s.self + "->>" + s.self + ": " + escape(callee.Name()+"()"))
+				s.add(step{Kind: "call", From: s.self, To: s.self, Text: callee.Name() + "()",
+					Site: s.src.place(call.Pos()), Target: s.src.place(callee.Pos())})
 				s.arrows++
 			} else if !s.probe {
 				s.dynamic = append(s.dynamic, shorten(types.ExprString(fun)))
@@ -472,7 +465,7 @@ func (s *scanner) callback(value ast.Expr) {
 		s.function(literal.Body)
 	} else if fn, ok := s.funcOf(value); ok {
 		if t, ok := s.resolve(fn, s.receiverType(value)); ok {
-			s.emit(t, true)
+			s.emit(t, true, value.Pos())
 		}
 	}
 }
@@ -498,18 +491,18 @@ func (s *scanner) funcOf(value ast.Expr) (*types.Func, bool) {
 
 // goroutine draws what runs concurrently, or notes that something does if it calls nothing here.
 func (s *scanner) goroutine(fun ast.Expr, action func()) {
-	if s.fragment("par", "in a new goroutine", action) {
+	if s.fragment("par", "in a new goroutine", fun.Pos(), action) {
 		return
 	}
 	name := "a function"
 	if _, literal := ast.Unparen(fun).(*ast.FuncLit); !literal {
 		name = shorten(types.ExprString(fun))
 	}
-	s.add("Note over " + s.self + ": " + escape("starts a goroutine for "+name))
+	s.note("starts a goroutine for "+name, fun.Pos())
 }
 
 // signal draws an arrow from a send or a close to the code that receives it.
-func (s *scanner) signal(verb string, channel ast.Expr) {
+func (s *scanner) signal(verb string, channel ast.Expr, site token.Pos) {
 	label := verb + " " + shorten(types.ExprString(channel))
 	all := len(s.channels.users(s.info, channel, receive))
 	receivers := s.visible(s.channels.users(s.info, channel, receive))
@@ -518,19 +511,20 @@ func (s *scanner) signal(verb string, channel ast.Expr) {
 	}
 	if s.probe {
 		if len(receivers) > 0 || verb != "close" {
-			s.add("signal")
+			s.add(step{})
 		}
 		return
 	}
 	switch {
 	case len(receivers) == 0 && verb == "close":
 	case len(receivers) == 0:
-		s.add("Note over " + s.self + ": " + escape(label+", no receiver found"))
+		s.note(label+", no receiver found", site)
 	case len(receivers) == 1:
-		to := s.laneOf(receivers[0])
-		s.add(s.self + "-)" + to + ": " + escape(label+" [received in "+receivers[0].Name()+"()]"))
+		s.add(step{Kind: "call", From: s.self, To: s.laneOf(receivers[0]), Text: label, Async: true,
+			Detail: "received in " + receivers[0].Name() + "()", Site: s.src.place(site),
+			Target: s.src.place(receivers[0].Pos())})
 	default:
-		s.add("Note over " + s.self + ": " + escape(label+", received in "+s.names(receivers)))
+		s.note(label+", received in "+s.names(receivers), site)
 	}
 }
 
@@ -544,8 +538,12 @@ func (s *scanner) origin(prefix string, channel ast.Expr) {
 		parts = append(parts, "closed by "+s.names(closers))
 	}
 	if len(parts) > 0 {
-		s.add("Note over " + s.self + ": " + escape(prefix+strings.Join(parts, ", ")))
+		s.note(prefix+strings.Join(parts, ", "), channel.Pos())
 	}
+}
+
+func (s *scanner) note(text string, site token.Pos) {
+	s.add(step{Kind: "note", From: s.self, Text: text, Site: s.src.place(site)})
 }
 
 func (d *diagram) visible(fns []*types.Func) []*types.Func {
@@ -565,16 +563,17 @@ func (d *diagram) names(fns []*types.Func) string {
 
 func (s *scanner) ifStmt(n *ast.IfStmt) {
 	s.scanAll(n.Init, n.Cond)
-	then := branch{types.ExprString(n.Cond), s.capture(func() { s.scan(n.Body) })}
+	then := branch{types.ExprString(n.Cond), n.Pos(), s.capture(func() { s.scan(n.Body) })}
 	otherwise := branch{label: "otherwise"}
 	if n.Else != nil {
-		otherwise.lines = s.capture(func() { s.scan(n.Else) })
+		otherwise.site = n.Else.Pos()
+		otherwise.steps = s.capture(func() { s.scan(n.Else) })
 	}
-	if len(then.lines) == 0 {
+	if len(then.steps) == 0 {
 		otherwise.label = "not (" + then.label + ")"
 	} else if last, ok := n.Body.List[len(n.Body.List)-1].(*ast.ReturnStmt); ok && last != nil &&
-		len(otherwise.lines) == 0 {
-		s.fragment("break", then.label+", then return", func() { s.out = then.lines })
+		len(otherwise.steps) == 0 {
+		s.fragment("break", then.label+", then return", n.Pos(), func() { s.steps = then.steps })
 		return
 	}
 	s.branches([]branch{then, otherwise})
@@ -582,23 +581,24 @@ func (s *scanner) ifStmt(n *ast.IfStmt) {
 
 type branch struct {
 	label string
-	lines []string
+	site  token.Pos
+	steps []step
 }
 
 // branches draws the alternatives that make calls.
 func (s *scanner) branches(all []branch) {
-	all = slices.DeleteFunc(all, func(b branch) bool { return len(b.lines) == 0 })
-	kind := "alt"
+	all = slices.DeleteFunc(all, func(b branch) bool { return len(b.steps) == 0 })
+	kind, block := "open", "alt"
 	if len(all) == 1 {
-		kind = "opt"
+		block = "opt"
 	}
 	for _, b := range all {
-		s.add(kind + " " + escape(shorten(b.label)))
-		s.out = append(s.out, b.lines...)
-		kind = "else"
+		s.add(step{Kind: kind, Block: block, Text: b.label, Site: s.src.place(b.site)})
+		s.steps = append(s.steps, b.steps...)
+		kind, block = "else", ""
 	}
 	if len(all) > 0 {
-		s.add("end")
+		s.add(step{Kind: "end"})
 	}
 }
 
@@ -638,7 +638,7 @@ func (s *scanner) cases(body *ast.BlockStmt, prefix string) {
 		if c.List == nil {
 			label = "otherwise"
 		}
-		all = append(all, branch{label, s.capture(func() { s.scanStmts(c.Body) })})
+		all = append(all, branch{label, c.Pos(), s.capture(func() { s.scanStmts(c.Body) })})
 	}
 	s.branches(all)
 }
@@ -662,13 +662,13 @@ func (s *scanner) selectStmt(n *ast.SelectStmt) {
 		case nil:
 		case *ast.SendStmt:
 			label = "sent to " + types.ExprString(comm.Chan)
-			action = func() { s.signal("send to", comm.Chan) }
+			action = func() { s.signal("send to", comm.Chan, comm.Pos()) }
 		default:
 			channel := received(comm)
 			label = "received from " + types.ExprString(channel)
 			action = func() { s.origin("", channel) }
 		}
-		all = append(all, branch{label, s.capture(func() {
+		all = append(all, branch{label, c.Pos(), s.capture(func() {
 			action()
 			s.scanStmts(c.Body)
 		})})

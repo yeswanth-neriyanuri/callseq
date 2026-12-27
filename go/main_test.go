@@ -62,7 +62,8 @@ func TestDiagrams(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := d.draw(entry)
+			d.draw(entry)
+			got := d.mermaid()
 			file := filepath.Join("testdata", test.name+".mmd")
 			if *update {
 				if err := os.WriteFile(file, []byte(got), 0o644); err != nil {
@@ -93,6 +94,46 @@ func TestFind(t *testing.T) {
 	for name, want := range map[string]string{"clash": "several functions", "nothing": "no function"} {
 		if _, err := src.find(name); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
+func TestAt(t *testing.T) {
+	src, err := load("testdata/sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const file = "testdata/sample/sample.go"
+	text, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for snippet, want := range map[string]string{
+		"key(n))\n\t}":          "sample.key",      // a call of another function
+		"size int":              "",                // no function
+		"defers(s *store)":      "sample.defers",   // a declaration
+		"return\n\t}\n\tif n >": "sample.branches", // inside a body
+		"area.Area()":           "sample.interfaces",
+		"v.Area()":              "sample/shape.Circle.Area",
+	} {
+		before, _, found := strings.Cut(string(text), snippet)
+		if !found {
+			t.Fatal(snippet)
+		}
+		line := strings.Count(before, "\n") + 1
+		column := len(before) - strings.LastIndex(before, "\n")
+		if snippet == "area.Area()" || snippet == "v.Area()" {
+			column += strings.Index(snippet, ".") + 1
+		}
+		got := ""
+		fn, err := src.at(file, line, column)
+		if err == nil {
+			got = src.fullName(fn)
+		} else if !strings.Contains(err.Error(), "is not in a function") {
+			t.Errorf("%q: got %v", snippet, err)
+		}
+		if got != want {
+			t.Errorf("%q: got %q, want %q", snippet, got, want)
 		}
 	}
 }

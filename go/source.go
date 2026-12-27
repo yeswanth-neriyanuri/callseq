@@ -5,6 +5,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 
 // source is the type-checked code of a module.
 type source struct {
+	root     string
 	fset     *token.FileSet
 	packages map[*types.Package]bool
 	bodies   map[*types.Func]*function
@@ -26,7 +29,11 @@ type function struct {
 }
 
 func load(dir string) (*source, error) {
-	s := &source{fset: token.NewFileSet(), packages: map[*types.Package]bool{},
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	s := &source{root: dir, fset: token.NewFileSet(), packages: map[*types.Package]bool{},
 		bodies: map[*types.Func]*function{}}
 	pkgs, err := packages.Load(&packages.Config{
 		Dir:  dir,
@@ -71,14 +78,17 @@ func load(dir string) (*source, error) {
 	return s, nil
 }
 
-// find returns the only function whose full name ends in the given one.
+// find returns the function with the given full name, or else the only one whose name ends in it.
 func (s *source) find(name string) (*types.Func, error) {
 	name = strings.NewReplacer("(", "", ")", "", "*", "").Replace(name)
 	var found []*types.Func
 	for fn, f := range s.bodies {
 		full := s.fullName(fn)
-		if f.decl.Body != nil && (full == name ||
-			strings.HasSuffix(full, "."+name) || strings.HasSuffix(full, "/"+name)) {
+		if f.decl.Body != nil && full == name {
+			return fn, nil
+		}
+		if f.decl.Body != nil && (strings.HasSuffix(full, "."+name) ||
+			strings.HasSuffix(full, "/"+name)) {
 			found = append(found, fn)
 		}
 	}
@@ -94,6 +104,55 @@ func (s *source) find(name string) (*types.Func, error) {
 		message += fmt.Sprintf("\n  %s  (%s)", s.fullName(fn), s.fset.Position(fn.Pos()))
 	}
 	return nil, fmt.Errorf("%s", message)
+}
+
+// at returns the function that is named at a position in a file, or else the one around it.
+func (s *source) at(file string, line, column int) (*types.Func, error) {
+	wanted, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	same := map[string]bool{}
+	isWanted := func(name string) bool {
+		result, known := same[name]
+		if !known {
+			info, err := os.Stat(name)
+			result = err == nil && os.SameFile(info, wanted)
+			same[name] = result
+		}
+		return result
+	}
+	for fn, f := range s.bodies {
+		first, last := s.fset.Position(f.decl.Pos()), s.fset.Position(f.decl.End())
+		if f.decl.Doc != nil {
+			first = s.fset.Position(f.decl.Doc.Pos())
+		}
+		if !isWanted(first.Filename) || f.decl.Body == nil || line < first.Line || line > last.Line {
+			continue
+		}
+		ast.Inspect(f.decl.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				p := s.fset.Position(id.Pos())
+				named, _ := f.info.Uses[id].(*types.Func)
+				if named != nil && p.Line == line && p.Column <= column && column <= p.Column+len(id.Name) {
+					if target := s.bodies[named.Origin()]; target != nil && target.decl.Body != nil {
+						fn = named.Origin()
+					}
+				}
+			}
+			return true
+		})
+		return fn, nil
+	}
+	for name := range same {
+		if same[name] {
+			return nil, fmt.Errorf("line %d is not in a function", line)
+		}
+	}
+	if strings.HasSuffix(file, "_test.go") {
+		return nil, fmt.Errorf("functions in test files cannot be drawn yet")
+	}
+	return nil, fmt.Errorf("no function here; the file may be left out of the build on this system")
 }
 
 // implementations returns the methods that a call to an interface's method can reach.

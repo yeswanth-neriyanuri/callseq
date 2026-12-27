@@ -11,11 +11,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"go/types"
 	"html"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -30,7 +32,8 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("gocallseq", flag.ExitOnError)
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: gocallseq [options] function\n"+
-			"The function is a name such as main, Type.Method or package.Function.")
+			"The function is a name such as main, Type.Method or package.Function,\n"+
+			"or a position such as file.go:12:5.")
 		flags.PrintDefaults()
 	}
 	dir := flags.String("C", ".", "folder of the Go module to read")
@@ -38,6 +41,7 @@ func run(args []string) error {
 	impls := flags.String("impl", "", "types to assume behind interfaces, separated by commas")
 	exclude := flags.String("exclude", "", "hide functions whose Type.Method matches this regular expression")
 	output := flags.String("out", "", "file to write, .html or .md (default: the function's name.html)")
+	asJSON := flags.Bool("json", false, "write the diagram to standard output for a program to draw")
 	flags.Parse(args)
 	if flags.NArg() != 1 {
 		flags.Usage()
@@ -54,6 +58,10 @@ func run(args []string) error {
 		}
 	}
 
+	position := regexp.MustCompile(`^(.+\.go):(\d+):(\d+)$`).FindStringSubmatch(flags.Arg(0))
+	if position != nil && *dir == "." {
+		*dir = moduleOf(position[1])
+	}
 	src, err := load(*dir)
 	if err != nil {
 		return err
@@ -64,11 +72,22 @@ func run(args []string) error {
 			return err
 		}
 	}
-	entry, err := src.find(flags.Arg(0))
+	var entry *types.Func
+	if position != nil {
+		line, _ := strconv.Atoi(position[2])
+		column, _ := strconv.Atoi(position[3])
+		entry, err = src.at(position[1], line, column)
+	} else {
+		entry, err = src.find(flags.Arg(0))
+	}
 	if err != nil {
 		return err
 	}
-	text := d.draw(entry)
+	d.draw(entry)
+	if *asJSON {
+		return d.writeJSON(os.Stdout, entry)
+	}
+	text := d.mermaid()
 
 	if *output == "" {
 		*output = strings.Trim(regexp.MustCompile(`\W+`).ReplaceAllString(flags.Arg(0), "-"), "-") + ".html"
@@ -92,9 +111,29 @@ func run(args []string) error {
 	return nil
 }
 
-func report(title string, items []string) {
+// moduleOf returns the folder of the go.mod that a file belongs to, or else the file's own.
+func moduleOf(file string) string {
+	if path, err := filepath.Abs(file); err == nil {
+		file = path
+	}
+	for dir := filepath.Dir(file); ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		if dir == filepath.Dir(dir) {
+			return filepath.Dir(file)
+		}
+	}
+}
+
+func unique(items []string) []string {
+	items = append([]string{}, items...)
 	slices.Sort(items)
-	items = slices.Compact(items)
+	return slices.Compact(items)
+}
+
+func report(title string, items []string) {
+	items = unique(items)
 	if len(items) == 0 {
 		return
 	}
