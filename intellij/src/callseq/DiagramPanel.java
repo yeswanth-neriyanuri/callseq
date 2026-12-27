@@ -1,17 +1,24 @@
 package callseq;
 
 import callseq.Diagram.*;
+import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.JBPopupMenu;
 import com.intellij.psi.*;
+import com.intellij.ui.DocumentAdapter;
+import com.intellij.ui.InplaceButton;
 import com.intellij.ui.components.*;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.util.ui.ColorIcon;
 import com.intellij.util.ui.JBUI;
+import com.intellij.util.ui.WrapLayout;
 import java.awt.*;
 import java.awt.event.*;
 import java.util.*;
@@ -19,6 +26,7 @@ import java.util.concurrent.CancellationException;
 import java.util.function.Predicate;
 import java.util.regex.*;
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
 
 /** A tab with one method's diagram, and the controls for how much of it to show. */
 final class DiagramPanel extends JPanel implements Disposable {
@@ -34,10 +42,12 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final Set<String> chosen = new LinkedHashSet<>();
   private final Map<String, Boolean> folds = new HashMap<>();
   private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
-  private final JBTextField hide = new JBTextField(30);
+  private final JBTextField hide = new JBTextField(22);
+  private final JBTextField find = new JBTextField(16);
+  private final JBLabel found = new JBLabel();
   private final JBLabel status = new JBLabel();
   private final JBCheckBox contexts = new JBCheckBox("Locks and threads");
-  private final JPanel legend = new JPanel(new FlowLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
+  private final JPanel legend = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
   private final JBScrollPane scroll = new JBScrollPane();
   private DiagramView view;
 
@@ -63,13 +73,21 @@ final class DiagramPanel extends JPanel implements Disposable {
     var refresh = new JButton("Refresh");
     refresh.addActionListener(e -> hideChanged());
 
-    var controls = new JPanel(new FlowLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4)));
+    addFind();
+    var controls = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4)));
     controls.add(new JBLabel(callers ? "Levels up:" : "Depth:"));
     controls.add(depth);
     controls.add(new JBLabel("Hide:"));
     controls.add(hide);
     controls.add(contexts);
     controls.add(refresh);
+    controls.add(new JBLabel("Find:"));
+    controls.add(find);
+    controls.add(new InplaceButton("Previous match (Shift+Enter)",
+        AllIcons.Actions.PreviousOccurence, e -> step(-1)));
+    controls.add(new InplaceButton("Next match (Enter)",
+        AllIcons.Actions.NextOccurence, e -> step(1)));
+    controls.add(found);
     controls.add(status);
     var top = new JPanel(new BorderLayout());
     top.add(controls, BorderLayout.NORTH);
@@ -77,6 +95,62 @@ final class DiagramPanel extends JPanel implements Disposable {
     add(top, BorderLayout.NORTH);
     add(scroll, BorderLayout.CENTER);
     scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
+  }
+
+  private void addFind() {
+    find.setName("find");
+    find.getEmptyText().setText("Class or method");
+    found.setToolTipText("Collapsed calls are not searched");
+    find.getDocument().addDocumentListener(new DocumentAdapter() {
+      @Override protected void textChanged(DocumentEvent e) {
+        if (view == null) return;
+        find(view.matchPath());
+        view.scrollToMatch();
+      }
+    });
+    find.addKeyListener(new KeyAdapter() {
+      @Override public void keyPressed(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.VK_ENTER) {
+          step(e.isShiftDown() ? -1 : 1);
+          e.consume();
+        } else if (e.getKeyCode() == KeyEvent.VK_ESCAPE && !find.getText().isEmpty()) {
+          find.setText("");
+          e.consume();
+        }
+      }
+    });
+    shortcut(IdeActions.ACTION_FIND, () -> {
+      find.requestFocusInWindow();
+      find.selectAll();
+    });
+    shortcut(IdeActions.ACTION_FIND_NEXT, () -> step(1));
+    shortcut(IdeActions.ACTION_FIND_PREVIOUS, () -> step(-1));
+  }
+
+  /** Runs something on the keys that the user has for an editor action, within this panel. */
+  private void shortcut(String actionId, Runnable action) {
+    var original = ActionManager.getInstance().getAction(actionId);
+    if (original != null) {
+      DumbAwareAction.create(e -> action.run())
+          .registerCustomShortcutSet(original.getShortcutSet(), this, this);
+    }
+  }
+
+  private void find(String path) {
+    view.find(find.getText().strip(), path);
+    showFound();
+  }
+
+  private void step(int offset) {
+    if (view == null) return;
+    view.step(offset);
+    view.scrollToMatch();
+    showFound();
+  }
+
+  private void showFound() {
+    found.setText(find.getText().isBlank() ? "" : view.matchCount() == 0 ? "No matches"
+        : view.matchPosition() + " of " + view.matchCount());
   }
 
   private void hideChanged() {
@@ -119,6 +193,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private void show(Diagram diagram) {
+    var match = (view == null) ? null : view.matchPath();
     view = new DiagramView(diagram, contexts.isSelected());
     showLegend();
     var mouse = new MouseAdapter() {
@@ -129,6 +204,7 @@ final class DiagramPanel extends JPanel implements Disposable {
         view.hover(null);
       }
       @Override public void mousePressed(MouseEvent e) {
+        view.requestFocusInWindow(); // so that the find shortcuts apply here
         if (e.isPopupTrigger()) popup(e);
       }
       @Override public void mouseReleased(MouseEvent e) {
@@ -147,8 +223,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     // Keep the place when a control changes
     var position = scroll.getViewport().getViewPosition();
     scroll.setViewportView(view);
-    scroll.setColumnHeaderView(view.header());
+    scroll.setColumnHeaderView(view.header(name -> find.setText(name + ".")));
     scroll.getViewport().setViewPosition(position);
+    find(match);
 
     var text = diagram.calls() + " calls, " + (diagram.lifelines().size() - 1) + " classes";
     if (callers) {
@@ -198,6 +275,8 @@ final class DiagramPanel extends JPanel implements Disposable {
     if (call.fold() != Fold.NONE) {
       item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
     }
+    item(menu, "Highlight Every Call to " + name,
+        () -> find.setText(DiagramView.qualifiedName(call)));
     menu.addSeparator();
     item(menu, "Hide " + name, () -> addHidden("^" + name.replace(".", "\\.") + "$"));
     item(menu, "Hide Everything in " + call.className(),

@@ -64,6 +64,7 @@ public final class TestStarter implements ApplicationStarter {
     testFolding();
     testLocks();
     testPaths();
+    testFind();
     testCaffeine();
     testCaffeinePaths();
     testSpring();
@@ -288,6 +289,75 @@ public final class TestStarter implements ApplicationStarter {
     await(panel, "Paths.middle() [has callers, raise levels]");
     hasNot(panel, "Paths.direct()");
     has(show("Paths", "unrelatedToo", "callseq.ShowCallers"), "Nothing in the project");
+  }
+
+  private void testFind() throws Exception {
+    var panel = show("Stored", "entry");
+    typeInFind(panel, "work");
+    check("typing highlights the matches", "1 of 5", found(panel));
+    press(panel, KeyEvent.VK_ENTER, 0);
+    check("Enter goes to the next", "2 of 5", found(panel));
+    press(panel, KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK);
+    press(panel, KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK);
+    check("Shift+Enter wraps around", "5 of 5", found(panel));
+    picture(panel, "find.png");
+    int depth = edt(() -> (Integer) field(panel, JSpinner.class).getValue());
+    edt(() -> { field(panel, JSpinner.class).setValue(depth + 1); return null; });
+    await(panel, "Stored.entry()");
+    Thread.sleep(500);
+    check("the match survives drawing again", "5 of 5", found(panel));
+    typeInFind(panel, "WORK()");
+    check("case does not matter", "1 of 5", found(panel));
+    typeInFind(panel, "nowhere");
+    check("nothing matches", "No matches", found(panel));
+    press(panel, KeyEvent.VK_ESCAPE, 0);
+    check("Escape clears", "", found(panel));
+
+    edt(() -> { menu(panel, "Stored.pass()", "Highlight Every Call to Stored.pass"); return null; });
+    check("the menu matches the exact name", "1 of 2", found(panel));
+    edt(() -> {
+      var header = (JComponent) field(panel, JScrollPane.class).getColumnHeader().getView();
+      for (int x = 0; x < header.getPreferredSize().width; x++) {
+        var at = new MouseEvent(header, MouseEvent.MOUSE_CLICKED, 0, 0, x, 10, 1, false,
+            MouseEvent.BUTTON1);
+        if ("Highlight the calls to Task".equals(header.getToolTipText(at))) {
+          header.dispatchEvent(at);
+          return null;
+        }
+      }
+      throw new AssertionError("No header for Task");
+    });
+    check("a class name highlights its calls", "1 of 1", found(panel));
+  }
+
+  private static JTextField findBox(Container root) {
+    for (var child : root.getComponents()) {
+      if ("find".equals(child.getName())) return (JTextField) child;
+      if (child instanceof JPanel inner && findBox(inner) != null) return findBox(inner);
+    }
+    return null;
+  }
+
+  private static void typeInFind(JComponent panel, String text) throws Exception {
+    edt(() -> { findBox(panel).setText(text); return null; });
+  }
+
+  private static void press(JComponent panel, int key, int modifiers) throws Exception {
+    edt(() -> {
+      var event = new KeyEvent(findBox(panel), KeyEvent.KEY_PRESSED, 0, modifiers, key,
+          KeyEvent.CHAR_UNDEFINED);
+      for (var listener : findBox(panel).getKeyListeners()) listener.keyPressed(event);
+      return null;
+    });
+  }
+
+  /** The label that follows the find box and its two buttons. */
+  private static String found(JComponent panel) throws Exception {
+    return edt(() -> {
+      var controls = findBox(panel).getParent();
+      int index = Arrays.asList(controls.getComponents()).indexOf(findBox(panel));
+      return ((JLabel) controls.getComponent(index + 3)).getText();
+    });
   }
 
   private void testCaffeinePaths() throws Exception {
@@ -554,7 +624,7 @@ public final class TestStarter implements ApplicationStarter {
     for (var child : controls.getComponents()) {
       if (child instanceof JLabel label) labels.append(label.getText()).append(' ');
     }
-    return labels.toString().replaceAll("(Depth|Levels up): Hide: ", "").strip();
+    return labels.toString().replaceAll("(Depth|Levels up): Hide: Find: ", "").strip();
   }
 
   private void picture(JComponent panel, String name) throws Exception {

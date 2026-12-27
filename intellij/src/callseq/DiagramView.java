@@ -7,12 +7,15 @@ import com.intellij.util.ui.GraphicsUtil;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
 import java.awt.*;
+import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 import javax.swing.*;
 
 /** Paints a diagram. The layout is computed once, so painting only visits the visible rows. */
@@ -20,6 +23,8 @@ final class DiagramView extends JComponent {
   private static final Color LINE = JBColor.namedColor("Component.borderColor", JBColor.GRAY);
   private static final Color ARROW = new JBColor(new Color(0x3574F0), new Color(0x6B9BFA));
   private static final Color HOVER = new JBColor(new Color(0xE7EFFD), new Color(0x2E436E));
+  private static final Color MATCH = new JBColor(new Color(0xFFF2A8), new Color(0x5E5320));
+  private static final Color CURRENT = new JBColor(new Color(0xFFC95C), new Color(0x94701B));
   private static final Color BAR = new JBColor(new Color(0xD5E1FB), new Color(0x35538F));
 
   private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
@@ -68,6 +73,8 @@ final class DiagramView extends JComponent {
   private int width;
   private int y;
   private Arrow hovered;
+  private List<Arrow> matches = List.of();
+  private Arrow current;
 
   /** Contexts is whether to show the locks and threads. */
   DiagramView(Diagram diagram, boolean contexts) {
@@ -296,6 +303,60 @@ final class DiagramView extends JComponent {
     return arrows.stream().filter(a -> a.bounds().contains(point)).findFirst().orElse(null);
   }
 
+  /**
+   * Highlights the calls whose Class.method() contains the text. Text with a dot is first taken as
+   * the start of the name, so that "Node." does not match those of another class ending in Node.
+   * Stays on the call with the path, if it matches.
+   */
+  void find(String text, String path) {
+    matches = List.of();
+    current = null;
+    if (!text.isEmpty()) {
+      var query = text.toLowerCase(Locale.ROOT);
+      if (query.contains(".")) matches = arrows.stream().filter(a -> nameOf(a).startsWith(query)).toList();
+      if (matches.isEmpty()) matches = arrows.stream().filter(a -> nameOf(a).contains(query)).toList();
+      current = matches.stream().filter(a -> a.call().path().equals(path)).findFirst()
+          .orElse(matches.isEmpty() ? null : matches.get(0));
+    }
+    repaint();
+  }
+
+  private static String nameOf(Arrow arrow) {
+    return qualifiedName(arrow.call()).toLowerCase(Locale.ROOT);
+  }
+
+  static String qualifiedName(Call call) {
+    return call.className() + "." + call.methodName() + "()";
+  }
+
+  /** Moves to a later or earlier match, wrapping around at the ends. */
+  void step(int offset) {
+    if (matches.isEmpty()) return;
+    current = matches.get(Math.floorMod(matches.indexOf(current) + offset, matches.size()));
+    repaint();
+  }
+
+  void scrollToMatch() {
+    if (current == null) return;
+    var bounds = new Rectangle(current.bounds());
+    bounds.grow(4 * pad, 2 * row);
+    scrollRectToVisible(bounds);
+  }
+
+  /** The path of the current match, or null. */
+  String matchPath() {
+    return (current == null) ? null : current.call().path();
+  }
+
+  int matchCount() {
+    return matches.size();
+  }
+
+  /** The position of the current match, from one. */
+  int matchPosition() {
+    return matches.indexOf(current) + 1;
+  }
+
   void hover(Point point) {
     var arrow = (point == null) ? null : arrowAt(point);
     if (arrow == hovered) return;
@@ -335,8 +396,13 @@ final class DiagramView extends JComponent {
       g.setColor(tint(band.locks()));
       g.fillRect(clip.x, band.top(), clip.width, band.bottom() - band.top());
     }
+    for (var match : matches) {
+      if (!match.bounds().intersects(clip)) continue;
+      g.setColor(fill(match));
+      g.fill(match.bounds());
+    }
     if (hovered != null) {
-      g.setColor(HOVER);
+      g.setColor(fill(hovered));
       g.fill(hovered.bounds());
     }
     g.setColor(LINE);
@@ -395,6 +461,12 @@ final class DiagramView extends JComponent {
     text(g, box.label(), x, baseline, UIUtil.getContextHelpForeground());
   }
 
+  /** What an arrow's row is filled with, or null for the background. */
+  private Color fill(Arrow arrow) {
+    return (arrow == current) ? CURRENT : matches.contains(arrow) ? MATCH
+        : (arrow == hovered) ? HOVER : null;
+  }
+
   private void paintArrow(Graphics2D g, Arrow arrow, Stroke solid, Stroke dashed) {
     int half = pad / 2;
     int tip;
@@ -436,23 +508,34 @@ final class DiagramView extends JComponent {
       }
       label += button.width + half;
     }
-    text(g, arrow.call().label(), label, labelY, UIUtil.getLabelForeground());
+    var fill = fill(arrow);
+    text(g, arrow.call().label(), label, labelY, UIUtil.getLabelForeground(),
+        (fill == null) ? backgroundAt(labelY) : fill);
   }
 
   /** Draws text over a patch of background, so that lifelines do not cross it. */
   private void text(Graphics2D g, String text, int x, int baseline, Color color) {
+    text(g, text, x, baseline, color, backgroundAt(baseline));
+  }
+
+  private static void text(Graphics2D g, String text, int x, int baseline, Color color,
+      Color background) {
     var font = g.getFontMetrics();
-    boolean hover = (hovered != null) && hovered.bounds().contains(x, baseline);
-    g.setColor(hover ? HOVER : backgroundAt(baseline));
+    g.setColor(background);
     g.fillRect(x, baseline - font.getAscent(), font.stringWidth(text),
         font.getAscent() + font.getDescent() - 1);
     g.setColor(color);
     g.drawString(text, x, baseline);
   }
 
-  /** The class names, which stay in place while the diagram scrolls down. */
-  JComponent header() {
+  /** The class names, which stay in place while the diagram scrolls down, and can be clicked. */
+  JComponent header(Consumer<String> onClick) {
     var header = new JComponent() {
+      @Override public String getToolTipText(MouseEvent event) {
+        int lane = laneAt(event.getX());
+        return (lane <= 0) ? null : "Highlight the calls to " + diagram.lifelines().get(lane);
+      }
+
       @Override public Dimension getPreferredSize() {
         return new Dimension(size.width, metrics.getHeight() + 3 * pad);
       }
@@ -480,6 +563,28 @@ final class DiagramView extends JComponent {
       }
     };
     header.setOpaque(true);
+    header.setToolTipText("");
+    var mouse = new MouseAdapter() {
+      @Override public void mouseMoved(MouseEvent e) {
+        header.setCursor(Cursor.getPredefinedCursor(
+            laneAt(e.getX()) > 0 ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+      }
+      @Override public void mouseClicked(MouseEvent e) {
+        int lane = laneAt(e.getX());
+        if (lane > 0) onClick.accept(diagram.lifelines().get(lane));
+      }
+    };
+    header.addMouseListener(mouse);
+    header.addMouseMotionListener(mouse);
     return header;
+  }
+
+  /** The lifeline whose name is at an x position in the header, or -1. The first is the caller. */
+  private int laneAt(int x) {
+    for (int i = 0; i < columns.length; i++) {
+      int half = metrics.stringWidth(diagram.lifelines().get(i)) / 2 + pad;
+      if (Math.abs(x - columns[i]) <= half) return i;
+    }
+    return -1;
   }
 }
