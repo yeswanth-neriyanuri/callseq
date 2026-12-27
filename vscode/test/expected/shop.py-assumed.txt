@@ -1,0 +1,30 @@
+branches
+-> shop: branches() @7:5
+  break not names, then return
+    -> store: check() @9:9
+  alt store.limit() > 3
+    -> shop: first() @12:9
+  else len(names) > 2
+    -> shop: first() @14:16
+    -> shop: second() @14:9
+      -> store: check() @35:16
+      -> store: check() @35:29
+      loop each of names
+        -> store: check() @36:40
+        -> shop: first() @36:13
+  else otherwise
+    -> store: check() @16:9
+  loop each of reversed(names)
+    -> Memory: put() @18:15
+      -> store: check() @43:16
+      -> store: check() @43:31
+  loop forever
+    -> Disk: get() @21:19
+      -> store: check() @37:16
+    opt if KeyError is raised
+      -> store: check() @23:13
+    -> Memory: close() @25:19
+      -> Store: close() @46:17
+        -> store: check() @24:9
+      -> store: check() @47:9
+unresolved: 

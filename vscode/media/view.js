@@ -80,7 +80,7 @@
     chips.replaceChildren(...diagram.assumed.map(name =>
       button(`${name} ✕`, `Stop assuming ${name} behind interfaces`,
         () => redraw({ assumed: diagram.assumed.filter(other => other !== name) }))));
-    const missing = diagram.errors.length + diagram.dynamic.length;
+    const missing = diagram.errors.length + diagram.dynamic.length + (diagram.unresolved ?? []).length;
     problemsButton.hidden = missing === 0;
     problemsButton.textContent = `⚠ ${missing}`;
     problems.textContent = '';
@@ -99,7 +99,9 @@
       lines.length ? `${title}\n${lines.map(line => `  ${line}`).join('\n')}\n` : '';
     return list('Not followed, called through a variable:', diagram.dynamic)
       + list('Code that did not compile, so calls may be missing. If imports fail, run go mod download:',
-        diagram.errors);
+        diagram.errors)
+      + list('Not drawn, as the language extension does not know them. These are mostly macros, calls into '
+        + 'libraries that are not installed, and C code that an #if leaves out:', diagram.unresolved ?? []);
   }
 
   // Layout and drawing
@@ -162,8 +164,9 @@
     const condition = (block, s, top) => {
       const g = link(blocks, s, s.text);
       block.labels.push({ g, top });
-      block.needed = Math.max(block.needed, measure(`[${s.text}]`));
-      svg('text', { y: top + 15 }, g).textContent = `[${s.text}]`;
+      const text = s.text.length > 90 ? `[${s.text.slice(0, 90)}…]` : `[${s.text}]`;
+      block.needed = Math.max(block.needed, measure(text));
+      svg('text', { y: top + 15 }, g).textContent = text;
     };
 
     for (const s of diagram.steps) {
@@ -305,7 +308,8 @@
         ? go(s.target) : choose(s, g));
     } else if (s.site) {
       const where = `${s.site.file.split('/').pop()}:${s.site.line}`;
-      act(g, s.target ? `${where}\n⌘-click to open what it reaches` : where,
+      act(g, s.target ? `${where}\n⌘-click to open what it reaches`
+        : s.text.length > 90 ? `${s.text}\n${where}` : where,
         e => go((e.metaKey || e.ctrlKey) && s.target ? s.target : s.site));
     }
     return g;

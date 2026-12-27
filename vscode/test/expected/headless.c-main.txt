@@ -1,0 +1,8 @@
+main
+-> headless.c: main() @7:5
+  -> headless.c: helper() @10:5
+    -> stock.c: stock_log() @5:28
+  -> stock.c: stock_log() @18:5
+  -> stock.c: stock_add() @20:5
+    -> stock.c: stock_log() @8:5
+unresolved: missing_call missing_init

@@ -5,14 +5,15 @@ set -e
 (cd ../go && go build -trimpath -ldflags=-s -o ../vscode/bin/gocallseq .)
 version=$(node -p 'require("./package.json").version')
 rm -rf build && mkdir -p build/extension
-cp -R package.json extension.js media bin build/extension/
+cp -R package.json extension.js calls.js readers media bin build/extension/
+rm -rf build/extension/readers/__pycache__
 cat > build/extension.vsixmanifest <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
     <Identity Language="en-US" Id="callseq" Version="$version" Publisher="yeshwanth"/>
     <DisplayName>Call Sequence</DisplayName>
-    <Description>Draws a sequence diagram of everything a Go function calls</Description>
+    <Description>Draws a sequence diagram of everything a Go, Python or C function calls</Description>
   </Metadata>
   <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation>
   <Dependencies/>
@@ -26,6 +27,7 @@ cat > 'build/[Content_Types].xml' <<XML
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="json" ContentType="application/json"/>
   <Default Extension="js" ContentType="application/javascript"/>
+  <Default Extension="py" ContentType="text/x-python"/>
   <Default Extension="css" ContentType="text/css"/>
   <Default Extension="vsixmanifest" ContentType="text/xml"/>
   <Override PartName="/extension/bin/gocallseq" ContentType="application/octet-stream"/>

@@ -1,0 +1,7 @@
+unknown
+-> shop: unknown() @68:5
+  alt thing is 1 | 2
+    -> store: check() @72:13
+  else otherwise
+    -> store: check() @74:13
+unresolved: vanish

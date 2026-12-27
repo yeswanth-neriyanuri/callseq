@@ -1,0 +1,9 @@
+tasks
+-> shop: tasks() @52:11
+  par at the same time
+    ~> shop: start fetch() @53:26
+      -> store: check() @59:5
+  par at the same time
+    ~> shop: start fetch() [shown above] @53:38
+  -> shop: fetch() [shown above] @54:11
+unresolved: 

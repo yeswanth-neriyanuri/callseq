@@ -1,0 +1,6 @@
+Memory.close
+-> Memory: close() @45:9
+  -> Store: close() @46:17
+    -> store: check() @24:9
+  -> store: check() @47:9
+unresolved: 

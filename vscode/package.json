@@ -1,8 +1,8 @@
 {
   "name": "callseq",
   "displayName": "Call Sequence",
-  "description": "Draws a sequence diagram of everything a Go function calls",
-  "version": "0.1.0",
+  "description": "Draws a sequence diagram of everything a Go, Python or C function calls",
+  "version": "0.2.0",
   "publisher": "yeshwanth",
   "private": true,
   "engines": { "vscode": "^1.100.0" },
@@ -18,11 +18,11 @@
   },
   "contributes": {
     "commands": [
-      { "command": "callseq.show", "title": "Show Call Sequence", "enablement": "editorLangId == go" }
+      { "command": "callseq.show", "title": "Show Call Sequence", "enablement": "editorLangId =~ /^(go|python|c)$/ || resourceExtname == .h" }
     ],
     "menus": {
       "editor/context": [
-        { "command": "callseq.show", "when": "editorLangId == go", "group": "navigation@9" }
+        { "command": "callseq.show", "when": "editorLangId =~ /^(go|python|c)$/ || resourceExtname == .h", "group": "navigation@9" }
       ]
     }
   }

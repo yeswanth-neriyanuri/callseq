@@ -1,0 +1,16 @@
+threads
+-> shop: threads() @39:5
+  par at the same time
+    ~> shop: start second() @40:38
+      -> store: check() @35:16
+      -> store: check() @35:29
+      loop each of names
+        -> store: check() @36:40
+        -> shop: first() @36:13
+  opt when first is run
+    -> shop: first() @42:20
+  opt when the lambda is run
+    -> store: check() @43:30
+  -> shop: inner() @49:5
+    -> store: check() @47:9
+unresolved: sort

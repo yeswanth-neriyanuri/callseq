@@ -2,36 +2,31 @@ const vscode = require('vscode');
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const path = require('path');
+const calls = require('./calls');
 
 const DEFAULT_DEPTH = 3;
 
 let panel; // the only diagram window, while it is open
-let request; // what the window shows or is loading: { root, entry, depth, assumed }
+let request; // what the window shows or is loading: { language, root, entry, depth, assumed }
 let running; // the process that reads the code
 
 function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('callseq.show', () => show(context)));
-  return { panel: () => panel, receive }; // for the tests
+  return { panel: () => panel, receive, calls }; // for the tests
 }
 
 async function show(context) {
   const editor = vscode.window.activeTextEditor;
-  if (!editor || editor.document.languageId !== 'go') return;
-  const unsaved = vscode.workspace.textDocuments.filter(d => d.languageId === 'go' && d.isDirty);
-  if (unsaved.length > 0) {
-    const save = 'Save and Draw';
-    const answer = await vscode.window.showWarningMessage(
-      'Go files with unsaved changes: the diagram is drawn from the saved files.', save);
-    if (answer !== save) return;
-    for (const document of unsaved) {
-      if (!await document.save()) return;
-    }
-  }
-  const { line, character } = editor.selection.active;
-  const before = editor.document.lineAt(line).text.slice(0, character);
-  const entry = `${editor.document.uri.fsPath}:${line + 1}:${Buffer.byteLength(before) + 1}`;
-  const next = { entry, depth: DEFAULT_DEPTH, assumed: [] };
+  if (!editor) return;
+  const { document, selection: { active } } = editor;
+  const language = languageOf(document);
+  if (!language) return;
+  const entry = language === 'go' ? await goEntry(document, active)
+    : { file: document.uri.fsPath, line: active.line + 1, character: active.character };
+  if (!entry) return;
+  calls.refresh();
+  const next = { language, entry, depth: DEFAULT_DEPTH, assumed: [] };
   if (panel) {
     panel.reveal(undefined, true);
     await draw(next);
@@ -39,6 +34,28 @@ async function show(context) {
     request = next; // drawn when the page is ready
     open(context);
   }
+}
+
+function languageOf({ languageId, uri }) {
+  // A header is taken for C++ unless the project says otherwise
+  if (languageId === 'cpp' && uri.fsPath.endsWith('.h')) return 'c';
+  return ['go', 'python', 'c'].includes(languageId) ? languageId : undefined;
+}
+
+/** The position of the cursor for gocallseq, which only reads saved files. */
+async function goEntry(document, { line, character }) {
+  const unsaved = vscode.workspace.textDocuments.filter(d => d.languageId === 'go' && d.isDirty);
+  if (unsaved.length > 0) {
+    const save = 'Save and Draw';
+    const answer = await vscode.window.showWarningMessage(
+      'Go files with unsaved changes: the diagram is drawn from the saved files.', save);
+    if (answer !== save) return undefined;
+    for (const other of unsaved) {
+      if (!await other.save()) return undefined;
+    }
+  }
+  const before = document.lineAt(line).text.slice(0, character);
+  return `${document.uri.fsPath}:${line + 1}:${Buffer.byteLength(before) + 1}`;
 }
 
 function open(context) {
@@ -78,10 +95,11 @@ async function draw(next) {
   running?.kill();
   panel?.webview.postMessage({ type: 'loading' });
   try {
-    const diagram = await read(next);
+    const diagram = next.language === 'go' ? await read(next)
+      : await calls.read(next, () => request !== next || !panel);
     if (request !== next || !panel) return;
     // The name stays right when lines move, unlike the position that it was found by
-    request = { ...next, root: diagram.root, entry: diagram.name };
+    request = { ...next, root: diagram.root, entry: diagram.entry ?? diagram.name };
     panel.title = diagram.steps[0].text;
     panel.webview.postMessage({ type: 'diagram', diagram });
   } catch (e) {

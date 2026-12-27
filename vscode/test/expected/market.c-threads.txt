@@ -1,0 +1,9 @@
+threads
+-> market.c: threads() @61:6
+  par at the same time
+    ~> market.c: start work() @64:35
+      -> market.c: check() @9:5
+        -> stock.c: stock_log() @5:27
+  -> other.c: stats() [other.c or stock.c] @66:5
+  -> market.c: threads() [recursive] @67:5
+unresolved: handler int

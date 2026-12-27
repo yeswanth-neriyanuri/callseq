@@ -1,0 +1,8 @@
+create
+-> shop: create() @62:5
+  -> Disk: Disk() @63:12
+    -> store: check() @13:9
+  -> Store: close() [or Memory] @64:10
+    -> store: check() @24:9
+  -> shop: create() [recursive] @65:5
+unresolved: 

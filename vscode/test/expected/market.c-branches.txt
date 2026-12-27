@@ -1,0 +1,41 @@
+branches
+-> market.c: branches() @13:5
+  alt n < 0
+    -> market.c: check() @16:9
+      -> stock.c: stock_log() @5:27
+  else n == 0
+    -> stock.c: stock_add() @19:9
+      -> stock.c: stock_log() @8:5
+  else otherwise
+    -> market.c: check() [shown above] @21:19
+    -> stock.c: stock_add() [shown above] @21:9
+  -> market.c: check() [shown above] @22:9
+  alt n == 5
+    -> market.c: check() [shown above] @25:9
+  else otherwise
+    -> market.c: check() [shown above] @26:14
+    alt check(n) == 6
+      -> market.c: check() [shown above] @27:9
+    else otherwise
+      -> market.c: check() [shown above] @29:9
+  alt n is 1 or 2
+    -> stock.c: stock_add() [shown above] @33:9
+  else otherwise
+    -> market.c: check() [shown above] @36:9
+  -> market.c: check() [shown above] @39:18
+  loop i < check(9)
+    -> market.c: check() [shown above] @39:32
+    -> market.c: check() [shown above] @40:9
+    -> stock.c: stock_add() [shown above] @39:46
+  loop n-- > 0
+    -> market.c: check() [shown above] @42:9
+  loop EACH(i, 3)
+    -> market.c: check() [shown above] @45:9
+  -> market.c: check() [shown above] @50:5
+  alt n > 1
+    -> market.c: check() [shown above] @55:20
+  else otherwise
+    -> stock.h: stock_inline() @55:31
+      -> stock.c: stock_log() @7:41
+  -> stock.c: stock_log() @57:5
+unresolved: TWICE
