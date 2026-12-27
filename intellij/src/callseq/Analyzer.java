@@ -7,6 +7,7 @@ import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.psi.*;
 import com.intellij.psi.search.GlobalSearchScope;
 import com.intellij.psi.search.LocalSearchScope;
+import com.intellij.psi.search.SearchScope;
 import com.intellij.psi.search.searches.OverridingMethodsSearch;
 import com.intellij.psi.search.searches.ReferencesSearch;
 import com.intellij.psi.util.*;
@@ -674,7 +675,7 @@ final class Analyzer {
             emit(functions.get(0), null, expression, false);
           } else {
             for (var function : functions) {
-              fragment("opt", "if it is " + nameOf(function.element()),
+              fragment("opt", "if it is " + nameAmong(functions, function),
                   () -> emit(function, null, expression, false));
             }
           }
@@ -1110,9 +1111,16 @@ final class Analyzer {
         return List.of(new Code(method, Map.of()));
       }
     }
+    if (value instanceof PsiMethodCallExpression call
+        && TAKING.matcher(String.valueOf(call.getMethodExpression().getReferenceName())).find()) {
+      return kept(call.getMethodExpression().getQualifierExpression(), sam, seen);
+    }
     if (!(value instanceof PsiReferenceExpression reference)
         || !(reference.resolve() instanceof PsiVariable variable)) return null;
-    if (variable instanceof PsiParameter parameter) return known.get(parameter);
+    if (variable instanceof PsiParameter parameter) {
+      return (parameter.getDeclarationScope() instanceof PsiForeachStatement each)
+          ? kept(each.getIteratedValue(), sam, seen) : known.get(parameter);
+    }
     if (!seen.add(variable)) return List.of();
     var values = assignedTo(variable);
     var scope = (variable instanceof PsiField) ? Map.<PsiParameter, List<Code>>of() : known;
@@ -1120,9 +1128,70 @@ final class Analyzer {
         : merge(values.stream().map(v -> functions(v, sam, scope, seen)).toList());
   }
 
+  private static final Pattern TAKING =
+      Pattern.compile("(?i)get|poll|take|remove|pop|peek|element|pull|first|last|next");
+  private static final Pattern PUTTING =
+      Pattern.compile("(?i)add|offer|put|push|enqueue|append|insert|set|register");
+
+  /** Finds the functions that are put in the queue or collection that an expression names. */
+  private List<Code> kept(PsiExpression container, PsiMethod sam, Set<PsiVariable> seen) {
+    if (!(PsiUtil.skipParenthesizedExprDown(container) instanceof PsiReferenceExpression reference)
+        || !(reference.resolve() instanceof PsiVariable variable)
+        || variable instanceof PsiParameter || variable instanceof PsiCompiledElement) return null;
+    if (!seen.add(variable)) return List.of();
+    var found = new ArrayList<List<Code>>();
+    for (var use : usesOf(variable)) {
+      if (use.getParent() instanceof PsiReferenceExpression name
+          && name.getParent() instanceof PsiMethodCallExpression call
+          && PUTTING.matcher(String.valueOf(name.getReferenceName())).find()) {
+        for (var argument : call.getArgumentList().getExpressions()) {
+          found.add(passed(argument, sam, seen));
+        }
+      }
+    }
+    return found.isEmpty() ? null : merge(found);
+  }
+
+  /** As functions, but also through the parameters of the method that it is in, from its callers. */
+  private List<Code> passed(PsiExpression expression, PsiMethod sam, Set<PsiVariable> seen) {
+    if (!(PsiUtil.skipParenthesizedExprDown(expression) instanceof PsiReferenceExpression reference)
+        || !(reference.resolve() instanceof PsiParameter parameter)
+        || !(parameter.getDeclarationScope() instanceof PsiMethod method)) {
+      return functions(expression, sam, Map.of(), seen);
+    }
+    if (!seen.add(parameter)) return List.of();
+    int index = method.getParameterList().getParameterIndex(parameter);
+    var found = new ArrayList<List<Code>>();
+    for (var use : usesOf(method)) {
+      if (use.getParent() instanceof PsiMethodCallExpression call
+          && call.getArgumentList().getExpressionCount() > index) {
+        found.add(passed(call.getArgumentList().getExpressions()[index], sam, seen));
+      }
+    }
+    return found.isEmpty() ? null : merge(found);
+  }
+
+  /** Where something is used, in an order that stays the same. */
+  private List<PsiElement> usesOf(PsiModifierListOwner element) {
+    boolean nearby = element instanceof PsiLocalVariable
+        || element.hasModifierProperty(PsiModifier.PRIVATE);
+    SearchScope scope = nearby ? new LocalSearchScope(element.getContainingFile())
+        : GlobalSearchScope.projectScope(project);
+    return ReferencesSearch.search(element, scope).findAll().stream().map(PsiReference::getElement)
+        .sorted(Comparator.comparing((PsiElement e) -> e.getContainingFile().getName())
+            .thenComparing(PsiElement::getTextOffset)).toList();
+  }
+
   private static List<Code> merge(List<List<Code>> branches) {
     var found = branches.stream().filter(Objects::nonNull).flatMap(List::stream).distinct().toList();
     return (found.isEmpty() && branches.contains(null)) ? null : found;
+  }
+
+  /** Names a function, by its class if another one's method is called the same. */
+  private static String nameAmong(List<Code> functions, Code function) {
+    var name = nameOf(function.element());
+    return functions.stream().filter(f -> nameOf(f.element()).equals(name)).count() == 1 ? name
+        : function.element() instanceof PsiMethod ? nameOf(ownerOf(function.element())) : name;
   }
 
   /** The values given to a variable in its own file. */

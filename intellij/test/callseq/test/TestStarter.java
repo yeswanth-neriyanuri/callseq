@@ -75,6 +75,7 @@ public final class TestStarter implements ApplicationStarter {
     testLocks();
     testFields();
     testSplits();
+    testQueues();
     testPaths();
     testFind();
     testExport();
@@ -403,6 +404,35 @@ public final class TestStarter implements ApplicationStarter {
       for (var warning : (List<?>) call(diagram(panel), "warnings")) texts.add((String) call(warning, "text"));
       return texts;
     });
+  }
+
+  private void testQueues() throws Exception {
+    var panel = show("Queues", "drain");
+    var expected = """
+        Queues.drain()
+        loop task != null
+        opt if it is byReference
+        Queues.byReference() -
+        Queues.work()
+        opt if it is Add
+        Add.run() -
+        Queues.work()
+        opt if it is Remove
+        Remove.run() -
+        Queues.work()
+        Queues.lambda in produce() -
+        Queues.work()
+        loop each hook in hooks
+        Queues.lambda in produce() -
+        Queues.work()
+        """;
+    check("tasks from a queue", expected, text(panel).split("\n", 2)[1]);
+    picture(panel, "queues.png");
+    var drain = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "drainWriteBuffer");
+    has(drain, "AddTask.run()");
+    has(drain, "RemovalTask.run()");
+    has(drain, "UpdateTask.run()");
+    picture(drain, "caffeine-queue.png");
   }
 
   private void testPaths() throws Exception {
