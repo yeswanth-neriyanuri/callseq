@@ -10,6 +10,7 @@ import com.intellij.openapi.ui.JBPopupMenu;
 import com.intellij.psi.*;
 import com.intellij.ui.components.*;
 import com.intellij.util.concurrency.AppExecutorUtil;
+import com.intellij.util.ui.ColorIcon;
 import com.intellij.util.ui.JBUI;
 import java.awt.*;
 import java.awt.event.*;
@@ -21,7 +22,9 @@ import javax.swing.*;
 /** A tab with one method's diagram, and the controls for how much of it to show. */
 final class DiagramPanel extends JPanel implements Disposable {
   private static final String HIDE_KEY = "callseq.hide";
+  private static final String CONTEXTS_KEY = "callseq.contexts";
   private static final int DEFAULT_DEPTH = 4;
+  private static final int MAX_LEGEND = 8;
 
   private final Project project;
   private final SmartPsiElementPointer<PsiMethod> start;
@@ -30,6 +33,8 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
   private final JBTextField hide = new JBTextField(30);
   private final JBLabel status = new JBLabel();
+  private final JBCheckBox contexts = new JBCheckBox("Locks and threads");
+  private final JPanel legend = new JPanel(new FlowLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
   private final JBScrollPane scroll = new JBScrollPane();
   private DiagramView view;
 
@@ -42,6 +47,13 @@ final class DiagramPanel extends JPanel implements Disposable {
     hide.getEmptyText().setText("Regex on Class.method, e.g. ^Node\\.|\\.log");
     hide.addActionListener(e -> hideChanged());
     depth.addChangeListener(e -> refresh());
+    contexts.setSelected(PropertiesComponent.getInstance(project).getBoolean(CONTEXTS_KEY, true));
+    contexts.setToolTipText("Shade the calls made while holding a lock, and color those handed to "
+        + "another thread");
+    contexts.addActionListener(e -> {
+      PropertiesComponent.getInstance(project).setValue(CONTEXTS_KEY, contexts.isSelected(), true);
+      refresh();
+    });
     var refresh = new JButton("Refresh");
     refresh.addActionListener(e -> hideChanged());
 
@@ -50,9 +62,13 @@ final class DiagramPanel extends JPanel implements Disposable {
     controls.add(depth);
     controls.add(new JBLabel("Hide:"));
     controls.add(hide);
+    controls.add(contexts);
     controls.add(refresh);
     controls.add(status);
-    add(controls, BorderLayout.NORTH);
+    var top = new JPanel(new BorderLayout());
+    top.add(controls, BorderLayout.NORTH);
+    top.add(legend, BorderLayout.SOUTH);
+    add(top, BorderLayout.NORTH);
     add(scroll, BorderLayout.CENTER);
     scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
   }
@@ -92,7 +108,8 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private void show(Diagram diagram) {
-    view = new DiagramView(diagram);
+    view = new DiagramView(diagram, contexts.isSelected());
+    showLegend();
     var mouse = new MouseAdapter() {
       @Override public void mouseMoved(MouseEvent e) {
         view.hover(e.getPoint());
@@ -128,6 +145,17 @@ final class DiagramPanel extends JPanel implements Disposable {
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
+  }
+
+  private void showLegend() {
+    legend.removeAll();
+    view.legend().entrySet().stream().limit(MAX_LEGEND).forEach(entry -> legend.add(
+        new JBLabel(entry.getKey(), new ColorIcon(JBUI.scale(12), entry.getValue()), SwingConstants.LEFT)));
+    int more = view.legend().size() - MAX_LEGEND;
+    if (more > 0) legend.add(new JBLabel("and " + more + " more"));
+    legend.setVisible(legend.getComponentCount() > 0);
+    legend.revalidate();
+    legend.repaint();
   }
 
   /** Opens a call one level past the depth, or closes it. */

@@ -44,6 +44,7 @@ final class Analyzer {
   private boolean includeTests;
   private boolean truncated;
   private int calls;
+  private int tasks;
 
   /** Folds maps a call's path to whether the user opened or closed it, overriding the depth. */
   Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen,
@@ -60,7 +61,8 @@ final class Analyzer {
 
   Diagram analyze(PsiMethod start) {
     includeTests = isTest(start);
-    var root = call(0, new Code(start, Map.of()), start, start, 0, false, "");
+    var root = call(0, new Code(start, Map.of()), start, start, 0, false, "",
+        new Context(List.of(), null));
     var names = Stream.concat(Stream.of("Caller"),
         lifelines.keySet().stream().map(Analyzer::nameOf)).toList();
     return new Diagram(nameOf(start.getContainingClass()) + "." + start.getName(),
@@ -69,7 +71,7 @@ final class Analyzer {
 
   /** The declared method is the one named at the call, or null for a lambda. */
   private Call call(int from, Code code, PsiMethod declared, PsiElement site, int depth,
-      boolean async, String path) {
+      boolean async, String path, Context context) {
     ProgressManager.checkCanceled();
     var element = code.element();
     var owner = ownerOf(element);
@@ -93,9 +95,9 @@ final class Analyzer {
       boolean repeated = expanded.getOrDefault(code, -1) >= remaining;
       if (depth == 0 || folds.getOrDefault(path, remaining > 0 && !repeated)) {
         expanded.merge(code, remaining, Math::max);
-        body = scan(code, to, depth, false, path);
+        body = scan(code, to, depth, false, path, context);
         fold = (body.isEmpty() || depth == 0) ? Fold.NONE : Fold.OPEN;
-      } else if (!scan(code, to, depth, true, path).isEmpty()) {
+      } else if (!scan(code, to, depth, true, path, context).isEmpty()) {
         fold = Fold.CLOSED;
         if (repeated && !folds.containsKey(path)) note = "shown above";
       }
@@ -112,19 +114,36 @@ final class Analyzer {
             .filter(c -> c.getQualifiedName() != null)
             .map(c -> new Implementation(c.getQualifiedName(), nameOf(c)))
             .distinct().sorted(Comparator.comparing(Implementation::name)).toList(),
-        path, fold, body);
+        path, fold, context, body);
   }
 
   /** Returns the calls in a body; a probe only finds out whether there are any. */
-  private List<Item> scan(Code code, int self, int depth, boolean probe, String path) {
+  private List<Item> scan(Code code, int self, int depth, boolean probe, String path,
+      Context context) {
     stack.push(code.element());
     try {
-      var scanner = new BodyScanner(code, self, depth, probe, path);
-      var items = scanner.capture(() -> scanner.visit(code.element().getBody()));
+      var scanner = new BodyScanner(code, self, depth, probe, path, context);
+      var items = scanner.capture(scanner::visitBody);
       scanner.finishStored();
-      return probe ? items : prune(items, false, false);
+      return probe ? items : prune(items);
     } finally {
       stack.pop();
+    }
+  }
+
+  private static List<Item> prune(List<Item> items) {
+    var used = new HashSet<String>();
+    collectLocks(items, used);
+    return prune(items, false, false, used);
+  }
+
+  private static void collectLocks(List<Item> items, Set<String> used) {
+    for (var item : items) {
+      if (item instanceof Call call) {
+        call.context().locks().forEach(lock -> used.add(lock.key()));
+      } else if (item instanceof Fragment fragment) {
+        fragment.sections().forEach(section -> collectLocks(section.items(), used));
+      }
     }
   }
 
@@ -133,8 +152,10 @@ final class Analyzer {
    *
    * @param follows whether calls are drawn after these items
    * @param loops whether calls are drawn after these items in the enclosing loop
+   * @param locks the locks that a drawn call is made under; taking any other is dropped too
    */
-  private static List<Item> prune(List<Item> items, boolean follows, boolean loops) {
+  private static List<Item> prune(List<Item> items, boolean follows, boolean loops,
+      Set<String> locks) {
     var result = new ArrayDeque<Item>();
     for (var item : items.reversed()) {
       switch (item) {
@@ -145,13 +166,16 @@ final class Analyzer {
         case Exit exit -> {
           if (exit.loopOnly() ? loops : follows) result.addFirst(exit);
         }
+        case LockChange change -> {
+          if (locks.contains(change.lock().key())) result.addFirst(change);
+        }
         case Fragment fragment -> {
           boolean hasCall = hasCall(fragment);
           boolean loop = fragment.kind().equals("loop");
           boolean after = follows || (loop && hasCall);
           boolean afterInLoop = loop ? hasCall : loops;
           var sections = fragment.sections().stream()
-              .map(s -> new Section(s.label(), prune(s.items(), after, afterInLoop))).toList();
+              .map(s -> new Section(s.label(), prune(s.items(), after, afterInLoop, locks))).toList();
           var kept = simplify(fragment.kind(), sections);
           if (kept != null) result.addFirst(kept);
           follows |= hasCall;
@@ -176,7 +200,8 @@ final class Analyzer {
     if (first.items().isEmpty()) return null;
     if (kind.equals("opt") && first.items().size() == 1
         && first.items().get(0) instanceof Exit exit && exit.condition().isEmpty()) {
-      return new Exit(exit.lane(), exit.label(), first.label(), exit.loopOnly());
+      return new Exit(exit.lane(), exit.label(), first.label(), exit.loopOnly(),
+          exit.context());
     }
     return new Fragment(kind, List.of(first));
   }
@@ -185,6 +210,7 @@ final class Analyzer {
     return switch (item) {
       case Call call -> true;
       case Exit exit -> false;
+      case LockChange change -> false;
       case Fragment fragment -> fragment.sections().stream()
           .flatMap(s -> s.items().stream()).anyMatch(Analyzer::hasCall);
     };
@@ -201,14 +227,18 @@ final class Analyzer {
     List<Item> out = new ArrayList<>();
     /** What a return statement leaves. */
     String exiting;
+    Context context;
+    /** The tryLock calls that an if statement accounts for. */
+    final Set<PsiMethodCallExpression> tried = new HashSet<>();
 
-    BodyScanner(Code code, int self, int depth, boolean probe, String path) {
+    BodyScanner(Code code, int self, int depth, boolean probe, String path, Context context) {
       this.code = code;
       this.self = self;
       this.depth = depth;
       this.probe = probe;
       this.path = path;
       this.exiting = nameOf(code.element());
+      this.context = context;
     }
 
     /** Draws a call to a body, and returns it unless hidden; a probe only leaves a mark. */
@@ -218,17 +248,114 @@ final class Analyzer {
         out.add(new Fragment("", List.of()));
         return null;
       }
+      var callContext = async ? newTask(ownerAndName(target.element())) : context;
       int offset = site.getTextRange().getEndOffset()
           - code.element().getTextRange().getStartOffset();
       var call = call(self, target, declared, site, depth + 1, async,
-          path + "/" + offset + ":" + nameOf(target.element()));
+          path + "/" + offset + ":" + nameOf(target.element()), callContext);
       out.add(call);
       return call;
     }
 
+    Context newTask(String name) {
+      return new Context(List.of(), probe ? null : new Task(++tasks, name));
+    }
+
+    void visitBody() {
+      var body = code.element().getBody();
+      if (code.element() instanceof PsiMethod method
+          && method.hasModifierProperty(PsiModifier.SYNCHRONIZED)) {
+        holding(thisLock(method.getContainingClass(),
+            method.hasModifierProperty(PsiModifier.STATIC)), () -> visit(body));
+      } else {
+        visit(body);
+      }
+    }
+
+    void within(Context other, Runnable action) {
+      var outer = context;
+      context = other;
+      action.run();
+      context = outer;
+    }
+
+    void holding(HeldLock lock, Runnable action) {
+      var before = context;
+      take(lock);
+      action.run();
+      if (context.locks().contains(lock)) release(lock);
+      context = before;
+    }
+
+    void take(HeldLock lock) {
+      context = plus(context, lock);
+      if (!probe) out.add(new LockChange(self, lock, true, context));
+    }
+
+    void release(HeldLock lock) {
+      if (!probe) out.add(new LockChange(self, lock, false, context));
+      var locks = new ArrayList<>(context.locks());
+      int index = locks.lastIndexOf(lock);
+      if (index >= 0) locks.remove(index);
+      context = new Context(List.copyOf(locks), context.task());
+    }
+
+    /** What is held after a branch or not: only the locks held either way. */
+    Context both(Context one, Context other) {
+      var locks = new ArrayList<>(one.locks());
+      locks.retainAll(other.locks());
+      return new Context(List.copyOf(locks), one.task());
+    }
+
+    /** Handles a call on a java.util.concurrent lock, and returns whether it was one. */
+    boolean visitLock(PsiMethodCallExpression expression, PsiMethod method) {
+      var qualifier = expression.getMethodExpression().getQualifierExpression();
+      if (qualifier == null || !InheritanceUtil.isInheritor(
+          PsiUtil.resolveClassInClassTypeOnly(qualifier.getType()),
+          "java.util.concurrent.locks.Lock")) return false;
+      switch (method.getName()) {
+        case "lock", "lockInterruptibly" -> take(lockOf(qualifier));
+        case "tryLock" -> {
+          if (!tried.contains(expression)) take(lockOf(qualifier));
+        }
+        case "unlock" -> release(lockOf(qualifier));
+        default -> {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /** Finds the locks that a condition being true, or being false, shows were taken. */
+    List<HeldLock> tryLocks(PsiExpression condition, boolean outcome) {
+      var value = PsiUtil.skipParenthesizedExprDown(condition);
+      if (value instanceof PsiPrefixExpression not
+          && not.getOperationTokenType() == JavaTokenType.EXCL) {
+        return tryLocks(not.getOperand(), !outcome);
+      }
+      if (value instanceof PsiPolyadicExpression several && several.getOperationTokenType()
+          == (outcome ? JavaTokenType.ANDAND : JavaTokenType.OROR)) {
+        return Arrays.stream(several.getOperands())
+            .flatMap(operand -> tryLocks(operand, outcome).stream()).toList();
+      }
+      if (outcome && value instanceof PsiMethodCallExpression call
+          && "tryLock".equals(call.getMethodExpression().getReferenceName())
+          && call.getMethodExpression().getQualifierExpression() != null) {
+        var qualifier = call.getMethodExpression().getQualifierExpression();
+        if (InheritanceUtil.isInheritor(PsiUtil.resolveClassInClassTypeOnly(qualifier.getType()),
+            "java.util.concurrent.locks.Lock")) {
+          tried.add(call);
+          return List.of(lockOf(qualifier));
+        }
+      }
+      return List.of();
+    }
+
     void finishStored() {
       stored.forEach((lambda, items) -> {
-        if (!ran.contains(lambda)) items.addAll(inline(lambda));
+        if (!ran.contains(lambda)) {
+          within(new Context(List.of(), context.task()), () -> items.addAll(inline(lambda)));
+        }
       });
     }
 
@@ -236,9 +363,11 @@ final class Analyzer {
     List<Item> inline(PsiLambdaExpression lambda) {
       var outer = exiting;
       exiting = "lambda";
+      var before = context;
       var items = capture(() -> visit(lambda.getBody()));
+      context = before;
       exiting = outer;
-      return probe ? items : prune(items, false, false);
+      return probe ? items : prune(items);
     }
 
     List<Item> capture(Runnable action) {
@@ -261,9 +390,9 @@ final class Analyzer {
       if (!items.isEmpty()) out.add(new Fragment(kind, List.of(new Section(label, items))));
     }
 
-    void branches(String condition, PsiElement then, PsiElement otherwise) {
-      var first = capture(() -> visit(then));
-      var second = capture(() -> visit(otherwise));
+    void branches(String condition, Runnable then, Runnable otherwise) {
+      var first = capture(then);
+      var second = capture(otherwise);
       if (!first.isEmpty() && !second.isEmpty()) {
         out.add(new Fragment("alt",
             List.of(new Section(condition, first), new Section("else", second))));
@@ -278,6 +407,7 @@ final class Analyzer {
       var qualifier = expression.getMethodExpression().getQualifierExpression();
       visit(qualifier);
       var method = expression.resolveMethod();
+      if (method != null && visitLock(expression, method)) return;
       if (qualifier != null && method != null
           && method.equals(LambdaUtil.getFunctionalInterfaceMethod(method.getContainingClass()))) {
         var functions = functions(qualifier, method, code.functions(), new HashSet<>());
@@ -344,20 +474,42 @@ final class Analyzer {
           && (call.note().equals("shown above") || call.note().equals("recursive"));
       for (int i = 0; i < arguments.length; i++) {
         var argument = arguments[i];
+        boolean task = !source && isTask(method, functionType(method, i));
         var passed = (functions.get(i) == null) ? List.<Code>of() : functions.get(i);
         if (drawnAbove || passed.stream().anyMatch(f -> ran.contains(f.element()))) continue;
-        if (argument instanceof PsiFunctionalExpression) {
-          visit(argument);
-        } else if (!source && isTask(functionType(method, i))) {
+        if (argument instanceof PsiLambdaExpression lambda) {
+          if (task) {
+            within(newTask("lambda in " + nameOf(code.element())),
+                () -> fragment("opt", "when the task is run", () -> out.addAll(inline(lambda))));
+          } else {
+            within(runBy(method, site), () -> visit(lambda));
+          }
+        } else if (argument instanceof PsiFunctionalExpression && !task) {
+          within(runBy(method, site), () -> visit(argument));
+        } else if (task) {
           for (var function : passed) emit(function, null, argument, true);
         } else if (!source || call != null) {
           for (var function : passed) {
-            fragment("opt", "when " + method.getName() + "() runs it",
-                () -> emit(function, null, argument, false));
+            within(runBy(method, site), () -> fragment("opt",
+                "when " + method.getName() + "() runs it",
+                () -> emit(function, null, argument, false)));
           }
         }
       }
       ran.addAll(before);
+    }
+
+    /** The map runs the function given to compute and the like while it has the entry locked. */
+    Context runBy(PsiMethod method, PsiElement site) {
+      var qualifier = (site instanceof PsiMethodCallExpression call)
+          ? call.getMethodExpression().getQualifierExpression() : null;
+      return (qualifier != null && Set.of("compute", "computeIfAbsent", "computeIfPresent", "merge")
+          .contains(method.getName()) && InheritanceUtil.isInheritor(
+              PsiUtil.resolveClassInClassTypeOnly(qualifier.getType()),
+              "java.util.concurrent.ConcurrentHashMap"))
+          ? plus(context, new HeldLock("entry of " + lockOf(qualifier).key(),
+              lockOf(qualifier).name() + " entry"))
+          : context;
     }
 
     @Override public void visitLambdaExpression(PsiLambdaExpression expression) {
@@ -381,7 +533,7 @@ final class Analyzer {
     }
 
     void exit(String label, boolean loopOnly) {
-      if (!probe) out.add(new Exit(self, label, "", loopOnly));
+      if (!probe) out.add(new Exit(self, label, "", loopOnly, context));
     }
 
     @Override public void visitReturnStatement(PsiReturnStatement statement) {
@@ -409,15 +561,83 @@ final class Analyzer {
     @Override public void visitClass(PsiClass type) {}
 
     @Override public void visitIfStatement(PsiIfStatement statement) {
+      var takenIfTrue = tryLocks(statement.getCondition(), true);
+      var takenIfFalse = tryLocks(statement.getCondition(), false);
       visit(statement.getCondition());
-      branches(shorten(statement.getCondition()),
-          statement.getThenBranch(), statement.getElseBranch());
+      var then = statement.getThenBranch();
+      var otherwise = statement.getElseBranch();
+      var ends = new Context[2];
+      var before = context;
+      branches(shorten(statement.getCondition()), () -> {
+        takenIfTrue.forEach(this::take);
+        visit(then);
+        ends[0] = context;
+        context = before;
+      }, () -> {
+        if (otherwise != null) takenIfFalse.forEach(this::take);
+        visit(otherwise);
+        ends[1] = context;
+      });
+      if (leaves(then)) {
+        context = ends[1];
+        if (otherwise == null) takenIfFalse.forEach(this::take);
+      } else {
+        context = leaves(otherwise) ? ends[0] : both(ends[0], ends[1]);
+      }
+    }
+
+    /** Whether the code after a statement is never reached from it. */
+    boolean leaves(PsiStatement statement) {
+      return switch (statement) {
+        case PsiReturnStatement s -> true;
+        case PsiThrowStatement s -> true;
+        case PsiBreakStatement s -> true;
+        case PsiContinueStatement s -> true;
+        case PsiIfStatement s -> leaves(s.getThenBranch()) && leaves(s.getElseBranch());
+        case PsiBlockStatement s -> leaves(s.getCodeBlock());
+        case PsiTryStatement s -> leaves(s.getFinallyBlock()) || (leaves(s.getTryBlock())
+            && Arrays.stream(s.getCatchBlocks()).allMatch(this::leaves));
+        case null, default -> false;
+      };
+    }
+
+    boolean leaves(PsiCodeBlock block) {
+      return block != null && block.getStatementCount() > 0
+          && leaves(block.getStatements()[block.getStatementCount() - 1]);
+    }
+
+    @Override public void visitSynchronizedStatement(PsiSynchronizedStatement statement) {
+      visit(statement.getLockExpression());
+      if (statement.getLockExpression() != null) {
+        holding(lockOf(statement.getLockExpression()), () -> visit(statement.getBody()));
+      }
+    }
+
+    @Override public void visitTryStatement(PsiTryStatement statement) {
+      visit(statement.getResourceList());
+      var before = context;
+      visit(statement.getTryBlock());
+      var end = context;
+      for (var section : statement.getCatchSections()) {
+        context = before;
+        visit(section);
+        if (!leaves(section.getCatchBlock())) end = both(end, context);
+      }
+      context = end;
+      visit(statement.getFinallyBlock());
+    }
+
+    /** A lock that a loop's body takes may not be held once the loop ends. */
+    void repeated(Runnable action) {
+      var before = context;
+      action.run();
+      context = both(before, context);
     }
 
     @Override public void visitConditionalExpression(PsiConditionalExpression expression) {
       visit(expression.getCondition());
-      branches(shorten(expression.getCondition()),
-          expression.getThenExpression(), expression.getElseExpression());
+      branches(shorten(expression.getCondition()), () -> visit(expression.getThenExpression()),
+          () -> visit(expression.getElseExpression()));
     }
 
     @Override public void visitSwitchStatement(PsiSwitchStatement statement) {
@@ -435,7 +655,7 @@ final class Analyzer {
       var group = new ArrayList<PsiStatement>();
       for (var statement : block.getBody().getStatements()) {
         if (statement instanceof PsiSwitchLabeledRuleStatement rule) {
-          fragment("opt", caseLabel(rule), () -> visit(rule.getBody()));
+          within(context, () -> fragment("opt", caseLabel(rule), () -> visit(rule.getBody())));
         } else if (statement instanceof PsiSwitchLabelStatement next) {
           visitCase(label, group);
           label = group.isEmpty() && !label.isEmpty()
@@ -449,7 +669,7 @@ final class Analyzer {
     }
 
     void visitCase(String label, List<PsiStatement> statements) {
-      fragment("opt", label, () -> statements.forEach(this::visit));
+      within(context, () -> fragment("opt", label, () -> statements.forEach(this::visit)));
     }
 
     String caseLabel(PsiSwitchLabelStatementBase label) {
@@ -462,29 +682,31 @@ final class Analyzer {
     }
 
     @Override public void visitWhileStatement(PsiWhileStatement statement) {
-      fragment("loop", shorten(statement.getCondition()),
-          () -> super.visitWhileStatement(statement));
+      var taken = tryLocks(statement.getCondition(), false);
+      repeated(() -> fragment("loop", shorten(statement.getCondition()),
+          () -> super.visitWhileStatement(statement)));
+      taken.forEach(this::take);
     }
 
     @Override public void visitDoWhileStatement(PsiDoWhileStatement statement) {
-      fragment("loop", shorten(statement.getCondition()),
-          () -> super.visitDoWhileStatement(statement));
+      repeated(() -> fragment("loop", shorten(statement.getCondition()),
+          () -> super.visitDoWhileStatement(statement)));
     }
 
     @Override public void visitForStatement(PsiForStatement statement) {
       visit(statement.getInitialization());
       var condition = statement.getCondition();
-      fragment("loop", (condition == null) ? "forever" : shorten(condition), () -> {
+      repeated(() -> fragment("loop", (condition == null) ? "forever" : shorten(condition), () -> {
         visit(condition);
         visit(statement.getBody());
         visit(statement.getUpdate());
-      });
+      }));
     }
 
     @Override public void visitForeachStatement(PsiForeachStatement statement) {
       visit(statement.getIteratedValue());
-      fragment("loop", "each " + statement.getIterationParameter().getName() + " in "
-          + shorten(statement.getIteratedValue()), () -> visit(statement.getBody()));
+      repeated(() -> fragment("loop", "each " + statement.getIterationParameter().getName() + " in "
+          + shorten(statement.getIteratedValue()), () -> visit(statement.getBody())));
     }
   }
 
@@ -595,6 +817,38 @@ final class Analyzer {
         : LambdaUtil.getFunctionalInterfaceMethod(parameter.getType());
   }
 
+  private static Context plus(Context context, HeldLock lock) {
+    var locks = new ArrayList<>(context.locks());
+    locks.add(lock);
+    return new Context(List.copyOf(locks), context.task());
+  }
+
+  private static HeldLock lockOf(PsiExpression expression) {
+    var value = PsiUtil.skipParenthesizedExprDown(expression);
+    if (value instanceof PsiThisExpression) {
+      return thisLock(PsiUtil.resolveClassInClassTypeOnly(value.getType()), false);
+    }
+    if (value instanceof PsiReferenceExpression reference
+        && reference.resolve() instanceof PsiField field && field.getContainingClass() != null) {
+      return new HeldLock(nameOf(field.getContainingClass()) + "." + field.getName(),
+          field.getName());
+    }
+    var text = shorten(value, 30);
+    return new HeldLock(text, text);
+  }
+
+  private static HeldLock thisLock(PsiClass type, boolean statically) {
+    var name = (type == null) ? "this" : statically ? nameOf(type) + ".class" : "this " + nameOf(type);
+    return new HeldLock(name, name);
+  }
+
+  /** Whether the library method runs a function given to it on another thread. */
+  private static boolean isTask(PsiMethod method, PsiMethod sam) {
+    return isTask(sam) || (sam != null && method.getName().endsWith("Async")
+        && InheritanceUtil.isInheritor(method.getContainingClass(),
+            "java.util.concurrent.CompletionStage"));
+  }
+
   private static boolean isTask(PsiMethod sam) {
     return sam != null && Set.of("java.lang.Runnable", "java.util.concurrent.Callable")
         .contains(String.valueOf(sam.getContainingClass().getQualifiedName()));
@@ -654,6 +908,10 @@ final class Analyzer {
   private static boolean isSuperCall(PsiElement element) {
     return element instanceof PsiMethodCallExpression call
         && call.getMethodExpression().textMatches("super");
+  }
+
+  private static String ownerAndName(PsiParameterListOwner element) {
+    return nameOf(ownerOf(element)) + "." + nameOf(element);
   }
 
   private static PsiClass ownerOf(PsiParameterListOwner element) {

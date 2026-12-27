@@ -1,11 +1,11 @@
 <idea-plugin>
   <id>callseq</id>
   <name>Call Sequence</name>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
   <vendor>Yeshwanth Neriyanuri</vendor>
   <description><![CDATA[
     Draws a sequence diagram of everything a Java method calls, to any depth.
-    Right-click a method and choose <b>Show Call Sequence</b>. Click a call to open its code, or + to expand it.
+    Right-click a method and choose <b>Show Call Sequence</b>. Click a call to open its code, or + to expand it. Shows which calls are made while holding a lock or on another thread.
   ]]></description>
   <idea-version since-build="263"/>
   <depends>com.intellij.modules.platform</depends>

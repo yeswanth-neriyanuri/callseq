@@ -1,6 +1,7 @@
 package callseq;
 
 import callseq.Diagram.*;
+import com.intellij.ui.ColorUtil;
 import com.intellij.ui.JBColor;
 import com.intellij.util.ui.GraphicsUtil;
 import com.intellij.util.ui.JBUI;
@@ -9,7 +10,9 @@ import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import javax.swing.*;
 
 /** Paints a diagram. The layout is computed once, so painting only visits the visible rows. */
@@ -21,14 +24,29 @@ final class DiagramView extends JComponent {
 
   private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
 
+  private static final Color[] THREADS = {
+    new JBColor(new Color(0x9B45C9), new Color(0xC58AE0)),
+    new JBColor(new Color(0x208A3C), new Color(0x5FB874)),
+    new JBColor(new Color(0xB8456B), new Color(0xE087A5)),
+  };
+  private static final Color[] LOCKS = {
+    new JBColor(new Color(0xF2A20D), new Color(0xD9A343)),
+    new JBColor(new Color(0x12A5A5), new Color(0x4DB8B8)),
+    new JBColor(new Color(0xE0653A), new Color(0xE08F6E)),
+    new JBColor(new Color(0x7A8F12), new Color(0xA9BC4F)),
+  };
+
   /** An arrow's row. */
   record Arrow(Call call, int y, int x1, int x2, Rectangle bounds) {}
-  /** The line for a return, throw, break or continue. */
-  private record Stop(Exit exit, int x, int baseline, Rectangle bounds) {}
+  /** The line for an exit or a lock change, which have no arrow. */
+  private record Note(String text, Color color, boolean exit, int x, int baseline,
+      Rectangle bounds) {}
+  /** The rows that run under the same locks. */
+  private record Band(int top, int bottom, List<HeldLock> locks) {}
   /** The outline of a fragment, or the divider of its later sections. */
   private record Box(Rectangle bounds, String kind, String label, boolean divider) {}
   /** The span in which a method is running. */
-  private record Bar(Rectangle bounds) {}
+  private record Bar(Rectangle bounds, Color color) {}
 
   private final Diagram diagram;
   private final FontMetrics metrics;
@@ -39,7 +57,11 @@ final class DiagramView extends JComponent {
   /** How many calls are running on each lifeline at the current y, during layout. */
   private final int[] running;
   private final List<Arrow> arrows = new ArrayList<>();
-  private final List<Stop> stops = new ArrayList<>();
+  private final List<Note> notes = new ArrayList<>();
+  private final List<Band> bands = new ArrayList<>();
+  private final Map<HeldLock, Color> lockColors = new LinkedHashMap<>();
+  private final Map<Task, Color> taskColors = new LinkedHashMap<>();
+  private final boolean contexts;
   private final List<Box> boxes = new ArrayList<>();
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
@@ -47,8 +69,10 @@ final class DiagramView extends JComponent {
   private int y;
   private Arrow hovered;
 
-  DiagramView(Diagram diagram) {
+  /** Contexts is whether to show the locks and threads. */
+  DiagramView(Diagram diagram, boolean contexts) {
     this.diagram = diagram;
+    this.contexts = contexts;
     setFont(UIUtil.getLabelFont());
     setOpaque(true);
     setBackground(UIUtil.getPanelBackground());
@@ -98,6 +122,7 @@ final class DiagramView extends JComponent {
         }
         case Fragment fragment -> fragment.sections().forEach(s -> widen(s.items(), gaps));
         case Exit exit -> {} // may cross the lifelines
+        case LockChange change -> {}
       }
     }
   }
@@ -106,10 +131,13 @@ final class DiagramView extends JComponent {
   private Rectangle layout(List<Item> items, int nesting) {
     Rectangle extent = null;
     for (var item : items) {
+      if (item instanceof LockChange && !contexts) continue;
       var bounds = switch (item) {
         case Call call -> layoutCall(call, nesting);
         case Fragment fragment -> layoutFragment(fragment, nesting);
-        case Exit exit -> layoutExit(exit);
+        case Exit exit -> layoutNote(exit.text(), STOP, true, exit.lane(), exit.context());
+        case LockChange change -> layoutNote(change.text(), UIUtil.getContextHelpForeground(),
+            false, change.lane(), change.context());
       };
       extent = (extent == null) ? bounds : extent.union(bounds);
     }
@@ -121,14 +149,56 @@ final class DiagramView extends JComponent {
     return columns[lane] + Math.max(0, running[lane] - 1) * pad / 2;
   }
 
-  private Rectangle layoutExit(Exit exit) {
+  private Rectangle layoutNote(String text, Color color, boolean exit, int lane, Context context) {
     int height = metrics.getHeight() + pad;
-    var bounds = new Rectangle(innermost(exit.lane()), y, metrics.stringWidth(exit.text()) + 4 * pad,
+    var bounds = new Rectangle(innermost(lane), y, metrics.stringWidth(text) + 4 * pad,
         height);
-    stops.add(new Stop(exit, bounds.x, y + pad / 2 + metrics.getAscent(), bounds));
+    notes.add(new Note(text, color, exit, bounds.x, y + pad / 2 + metrics.getAscent(), bounds));
     y += height;
+    extendBand(bounds, context);
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
     return bounds;
+  }
+
+  /** Adds a row to the band of its locks, or starts a new one if they differ. */
+  private void extendBand(Rectangle row, Context context) {
+    if (!contexts) return;
+    var locks = context.locks().stream().distinct().toList();
+    for (var lock : locks) lockColors.computeIfAbsent(lock, l -> LOCKS[lockColors.size() % LOCKS.length]);
+    int bottom = row.y + row.height;
+    var last = bands.isEmpty() ? null : bands.get(bands.size() - 1);
+    if (last != null && last.locks().equals(locks)) {
+      bands.set(bands.size() - 1, new Band(last.top(), bottom, locks));
+    } else {
+      bands.add(new Band(row.y, bottom, locks));
+    }
+  }
+
+  private Color threadColor(Context context) {
+    return (!contexts || context.task() == null) ? ARROW
+        : taskColors.computeIfAbsent(context.task(), t -> THREADS[taskColors.size() % THREADS.length]);
+  }
+
+  /** The background under a y position, tinted by the locks held there. */
+  private Color backgroundAt(int position) {
+    for (var band : bands) {
+      if (position >= band.top() && position < band.bottom()) return tint(band.locks());
+    }
+    return getBackground();
+  }
+
+  private Color tint(List<HeldLock> locks) {
+    var color = getBackground();
+    for (var lock : locks) color = ColorUtil.mix(color, lockColors.get(lock), 0.2);
+    return color;
+  }
+
+  /** What the colors stand for: each lock that is held and each task, in order of appearance. */
+  Map<String, Color> legend() {
+    var legend = new LinkedHashMap<String, Color>();
+    lockColors.keySet().forEach(lock -> legend.putIfAbsent("Holding " + lock.name(), tint(List.of(lock))));
+    taskColors.forEach((task, color) -> legend.put("Task " + task.number() + ": " + task.name(), color));
+    return legend;
   }
 
   /** The label with its fold button, if any. */
@@ -169,6 +239,8 @@ final class DiagramView extends JComponent {
     int extent = self ? loop + 2 * pad + text : Math.max(Math.abs(x2 - x1), text + 2 * pad);
     var bounds = new Rectangle(left, y, extent, row);
     y += row;
+    extendBand(bounds, call.context());
+    var color = threadColor(call.context());
     arrows.add(new Arrow(call, y - pad, x1, x2, bounds));
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
     if (call.body().isEmpty()) return bounds;
@@ -179,7 +251,7 @@ final class DiagramView extends JComponent {
     running[call.to()]--;
     y += pad;
     int half = pad / 2;
-    bars.add(new Bar(new Rectangle(bar - half, start, 2 * half, y - pad - start)));
+    bars.add(new Bar(new Rectangle(bar - half, start, 2 * half, y - pad - start), color));
     return bounds.union(inner);
   }
 
@@ -236,8 +308,13 @@ final class DiagramView extends JComponent {
     var fold = foldAt(event.getPoint());
     if (fold != null) return (fold.fold() == Fold.OPEN) ? "Collapse" : "Expand";
     var call = callAt(event.getPoint());
-    return (call == null) ? null
-        : call.className() + "." + call.methodName() + (call.async() ? " (as a task)" : "");
+    if (call == null) return null;
+    var tip = call.className() + "." + call.methodName() + (call.async() ? " (as a task)" : "");
+    if (!contexts) return tip;
+    var locks = call.context().locks().stream().map(HeldLock::name).distinct().toList();
+    if (!locks.isEmpty()) tip += ", holding " + String.join(" and ", locks);
+    if (call.context().task() != null) tip += ", in task " + call.context().task().number();
+    return tip;
   }
 
   @Override public Dimension getPreferredSize() {
@@ -253,6 +330,11 @@ final class DiagramView extends JComponent {
     g.fill(clip);
     g.setFont(getFont());
 
+    for (var band : bands) {
+      if (band.locks().isEmpty() || band.bottom() < clip.y || band.top() > clip.y + clip.height) continue;
+      g.setColor(tint(band.locks()));
+      g.fillRect(clip.x, band.top(), clip.width, band.bottom() - band.top());
+    }
     if (hovered != null) {
       g.setColor(HOVER);
       g.fill(hovered.bounds());
@@ -264,7 +346,7 @@ final class DiagramView extends JComponent {
         new float[] {4, 4}, 0);
     for (var bar : bars.reversed()) {
       if (!bar.bounds().intersects(clip)) continue;
-      g.setColor(BAR);
+      g.setColor(bar.color() == ARROW ? BAR : ColorUtil.mix(getBackground(), bar.color(), 0.3));
       g.fill(bar.bounds());
       g.setColor(LINE);
       g.draw(bar.bounds());
@@ -272,14 +354,18 @@ final class DiagramView extends JComponent {
     for (var box : boxes) {
       if (box.bounds().intersects(clip)) paintBox(g, box, solid, dashed);
     }
-    for (var stop : stops) {
-      if (!stop.bounds().intersects(clip)) continue;
+    for (var note : notes) {
+      if (!note.bounds().intersects(clip)) continue;
       int half = pad / 2;
-      int middle = stop.baseline() - metrics.getAscent() / 2 + 1;
-      g.setColor(STOP);
-      g.drawLine(stop.x() - half, middle - half, stop.x() + half, middle + half);
-      g.drawLine(stop.x() - half, middle + half, stop.x() + half, middle - half);
-      text(g, stop.exit().text(), stop.x() + 2 * pad, stop.baseline(), STOP);
+      int middle = note.baseline() - metrics.getAscent() / 2 + 1;
+      g.setColor(note.color());
+      if (note.exit()) {
+        g.drawLine(note.x() - half, middle - half, note.x() + half, middle + half);
+        g.drawLine(note.x() - half, middle + half, note.x() + half, middle - half);
+      } else {
+        g.fillRect(note.x() - half, middle - half, 2 * half, 2 * half);
+      }
+      text(g, note.text(), note.x() + 2 * pad, note.baseline(), note.color());
     }
     for (var arrow : arrows) {
       if (arrow.bounds().intersects(clip)) paintArrow(g, arrow, solid, dashed);
@@ -314,7 +400,8 @@ final class DiagramView extends JComponent {
     int direction;
     int label = labelX(arrow);
     int labelY = arrow.y() - half;
-    g.setColor(ARROW);
+    var color = threadColor(arrow.call().context());
+    g.setColor(color);
     g.setStroke(arrow.call().async() ? dashed : solid);
     if (arrow.x1() == arrow.x2()) {
       int x = arrow.x1() + half;
@@ -337,7 +424,7 @@ final class DiagramView extends JComponent {
       var button = buttonBounds(arrow);
       g.setColor(getBackground());
       g.fill(button);
-      g.setColor(ARROW);
+      g.setColor(color);
       g.drawRect(button.x, button.y, button.width - 1, button.height - 1);
       int middleX = button.x + button.width / 2;
       int middleY = button.y + button.height / 2;
@@ -355,7 +442,7 @@ final class DiagramView extends JComponent {
   private void text(Graphics2D g, String text, int x, int baseline, Color color) {
     var font = g.getFontMetrics();
     boolean hover = (hovered != null) && hovered.bounds().contains(x, baseline);
-    g.setColor(hover ? HOVER : getBackground());
+    g.setColor(hover ? HOVER : backgroundAt(baseline));
     g.fillRect(x, baseline - font.getAscent(), font.stringWidth(text),
         font.getAscent() + font.getDescent() - 1);
     g.setColor(color);

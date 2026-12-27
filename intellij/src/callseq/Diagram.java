@@ -11,10 +11,20 @@ record Diagram(String title, List<String> lifelines, List<Item> items, int calls
 
   sealed interface Item {}
 
+  /** A lock that is held; the key tells apart locks of the same name. */
+  record HeldLock(String key, String name) {}
+
+  /** The locks held at some point, and the task it runs in; the calling thread's is empty. */
+  record Context(List<HeldLock> locks, Task task) {}
+
+  /** Work that was handed over to run on another thread. */
+  record Task(int number, String name) {}
+
   /** An arrow from one lifeline to another, with the calls that the method goes on to make. */
   record Call(int from, int to, String className, String methodName, String note, boolean async,
       SmartPsiElementPointer<PsiElement> target, SmartPsiElementPointer<PsiElement> site,
-      List<Implementation> implementations, String path, Fold fold, List<Item> body)
+      List<Implementation> implementations, String path, Fold fold,
+      Context context, List<Item> body)
       implements Item {
     String label() {
       return methodName + (methodName.startsWith("lambda") ? "" : "()")
@@ -26,9 +36,17 @@ record Diagram(String title, List<String> lifelines, List<Item> items, int calls
   enum Fold { NONE, OPEN, CLOSED }
 
   /** A return, throw, break or continue that skips calls drawn further down. */
-  record Exit(int lane, String label, String condition, boolean loopOnly) implements Item {
+  record Exit(int lane, String label, String condition, boolean loopOnly, Context context)
+      implements Item {
     String text() {
       return condition.isEmpty() ? label : "if " + condition + ": " + label;
+    }
+  }
+
+  /** A lock being taken or released. */
+  record LockChange(int lane, HeldLock lock, boolean taken, Context context) implements Item {
+    String text() {
+      return (taken ? "locks " : "unlocks ") + lock.name();
     }
   }
 

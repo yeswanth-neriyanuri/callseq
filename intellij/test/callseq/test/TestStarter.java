@@ -62,6 +62,7 @@ public final class TestStarter implements ApplicationStarter {
     testSample();
     testStored();
     testFolding();
+    testLocks();
     testCaffeine();
     testSpring();
   }
@@ -176,6 +177,65 @@ public final class TestStarter implements ApplicationStarter {
     awaitGone(panel, "Sample.deep()");
   }
 
+  private void testLocks() throws Exception {
+    var panel = show("Locks", "entry");
+    var expected = """
+        Locks.entry()
+        Locks.free()
+        locks lock
+        Locks.held() {lock}
+        Job2.run() - async task 1
+        Locks.inTask() task 1
+        locks lock
+        Locks.held() {lock} task 1
+        unlocks lock
+        opt when the task is run
+        Locks.inTask() task 2
+        unlocks lock
+        Locks.free()
+        alt lock.tryLock()
+        locks lock
+        Locks.held() {lock}
+        unlocks lock
+        else
+        Locks.free()
+        locks key
+        Locks.heldKey() {key}
+        unlocks key
+        opt when the lambda is run
+        Locks.heldEntry() {map entry}
+        Locks.guarded() -
+        locks this Locks
+        Locks.heldThis() {this Locks}
+        unlocks this Locks
+        Locks.bail() -
+        exit !lock.tryLock() -> bail returns
+        locks lock
+        Locks.held() {lock}
+        opt map.isEmpty()
+        unlocks lock
+        exit  -> bail returns
+        Locks.held() {lock}
+        unlocks lock
+        Locks.free()
+        locks lock
+        unlocks lock
+        Locks.free()
+        """;
+    check("locks and tasks", expected, text(panel).split("\n", 2)[1]);
+    picture(panel, "locks.png");
+    int height = view(panel).getPreferredSize().height;
+    edt(() -> {
+      field(panel, JCheckBox.class).doClick(0);
+      return null;
+    });
+    long deadline = System.nanoTime() + 10_000_000_000L;
+    while (edt(() -> view(panel).getPreferredSize().height) >= height
+        && System.nanoTime() < deadline) Thread.sleep(50);
+    check("unticking removes the lock lines", true, view(panel).getPreferredSize().height < height);
+    edt(() -> { field(panel, JCheckBox.class).doClick(0); return null; });
+  }
+
   private void testSpring() throws Exception {
     long begin = System.nanoTime();
     var panel = show("org.springframework.context.support.AbstractApplicationContext", "refresh");
@@ -215,6 +275,10 @@ public final class TestStarter implements ApplicationStarter {
     edt(() -> { field(panel, JSpinner.class).setValue(10); return null; });
     await(panel, "FrequencySketch.frequency()");
     has(panel, "BoundedLocalCache.onAccess()");
+    has(panel, "BoundedLocalCache.performCleanUp() - task 1\nlocks evictionLock\n"
+        + "BoundedLocalCache.maintenance() - {evictionLock} task 1\n");
+    has(panel, "opt catch Throwable\nBoundedLocalCache.maintenance() - {evictionLock}\n");
+    has(panel, "BoundedLocalCache.hasExpired() - {evictionLock, data entry, node} task 1\n");
     System.out.printf("Caffeine depth 10: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
   }
@@ -361,9 +425,10 @@ public final class TestStarter implements ApplicationStarter {
               case "CLOSED" -> " +";
               default -> "";
             }).append(note.isEmpty() ? "" : " [" + note + "]")
-            .append(values.get("async").equals(true) ? " async" : "").append('\n');
+            .append(values.get("async").equals(true) ? " async" : "").append(context(values)).append('\n');
       }
       case "Fragment" -> lines.append(values.get("kind")).append(' ');
+      case "LockChange" -> lines.append(call(item, "text")).append('\n');
       case "Exit" -> lines.append("exit ").append(values.get("condition")).append(" -> ")
           .append(values.get("label")).append('\n');
       case "Section" -> lines.append(values.get("label")).append('\n');
@@ -376,9 +441,25 @@ public final class TestStarter implements ApplicationStarter {
     }
   }
 
+  /** The locks held at a call, and the number of the task it runs in. */
+  private static String context(Map<String, Object> values) throws Exception {
+    var context = values.get("context");
+    var names = new ArrayList<String>();
+    for (var lock : (List<?>) call(context, "locks")) names.add(call(lock, "name").toString());
+    var task = call(context, "task");
+    return (names.isEmpty() ? "" : " {" + String.join(", ", names) + "}")
+        + (task == null ? "" : " task " + call(task, "number"));
+  }
+
+  private static Object call(Object target, String method) throws Exception {
+    var accessor = target.getClass().getDeclaredMethod(method);
+    accessor.setAccessible(true);
+    return accessor.invoke(target);
+  }
+
   private static String status(JComponent panel) {
     var labels = new StringBuilder();
-    var controls = (Container) panel.getComponent(0);
+    var controls = (Container) ((Container) panel.getComponent(0)).getComponent(0);
     for (var child : controls.getComponents()) {
       if (child instanceof JLabel label) labels.append(label.getText()).append(' ');
     }
@@ -397,8 +478,21 @@ public final class TestStarter implements ApplicationStarter {
       header.paint(g);
       g.translate(0, header.getHeight());
       view.paint(g);
-      return ImageIO.write(image, "png", new File(output.toFile(), name));
+      ImageIO.write(image, "png", new File(output.toFile(), name));
+
+      panel.setSize(1100, 400);
+      layout(panel);
+      var whole = new BufferedImage(1100, 400, BufferedImage.TYPE_INT_RGB);
+      panel.paint(whole.createGraphics());
+      return ImageIO.write(whole, "png", new File(output.toFile(), "panel-" + name));
     });
+  }
+
+  private static void layout(Container container) {
+    container.doLayout();
+    for (var child : container.getComponents()) {
+      if (child instanceof Container inner) layout(inner);
+    }
   }
 
   private void await(JComponent panel, String expected) throws Exception {
