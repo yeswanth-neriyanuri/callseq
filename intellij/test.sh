@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs the plugin in a throwaway, windowless IntelliJ and drives it on a temporary project that
-# reads ../test/Sample.java and Caffeine's sources. Your own IDE and its settings are not touched.
+# reads ../test/Sample.java and Caffeine's and Spring's sources. Your own IDE and its settings are not touched.
 set -e
 cd "$(dirname "$0")"
 ./build.sh
@@ -17,12 +17,14 @@ cp -R test/META-INF "$box/classes/"
 cp build/callseq.jar "$box/plugins/callseq/lib/"
 
 root() { echo "<content url=\"file://$1\"><sourceFolder url=\"file://$1\" isTestSource=\"false\"/></content>"; }
+spring=${SPRING:-$HOME/GitHub/spring-framework}
+roots=$(for module in core beans context aop expression; do root "$spring/spring-$module/src/main/java"; done)
 jars=$(find "$HOME/.gradle/caches/modules-2" \( -name 'jspecify-*.jar' -o -name 'error_prone_annotations-*.jar' \) \
   ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec echo '<root url="jar://{}!/"/>' \;)
 cat > "$project/callseq-test.iml" <<XML
 <module type="JAVA_MODULE" version="4"><component name="NewModuleRootManager">
 $(root "$(cd .. && pwd)/test") $(root "$caffeine/src/main/java")
-$(root "$caffeine/build/generated/sources/node") $(root "$caffeine/build/generated/sources/local-cache")
+$(root "$caffeine/build/generated/sources/node") $(root "$caffeine/build/generated/sources/local-cache") $roots
 <orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/>
 <orderEntry type="module-library"><library><CLASSES>$jars</CLASSES><JAVADOC/><SOURCES/></library></orderEntry>
 </component></module>

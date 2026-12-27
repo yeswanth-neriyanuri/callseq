@@ -60,7 +60,10 @@ public final class TestStarter implements ApplicationStarter {
 
     registerToolWindow();
     testSample();
+    testStored();
+    testFolding();
     testCaffeine();
+    testSpring();
   }
 
   /** A windowless IDE ignores declared tool windows, so the declared one is registered here. */
@@ -83,10 +86,10 @@ public final class TestStarter implements ApplicationStarter {
     has(panel, "Animal.speak() [2 implementations]");
     has(panel, "loop i < 2");
     hasNot(panel, "Circle.name()");
-    has(panel, "Job.run() async");
+    has(panel, "Job.run() -");
     has(panel, "opt when the lambda is run");
     has(panel, "Sample.entry() [recursive]");
-    has(panel, "Sample.helper() [shown above]");
+    has(panel, "Sample.helper() + [shown above]");
     has(panel, "1 unresolved");
     hasNot(panel, "Sample.size()");
 
@@ -95,7 +98,7 @@ public final class TestStarter implements ApplicationStarter {
     hasNot(panel, "Animal.speak()");
 
     edt(() -> { field(panel, JSpinner.class).setValue(2); return null; });
-    await(panel, "Sample.helper() [more, raise depth]");
+    await(panel, "Sample.helper() +\n");
 
     edt(() -> { menu(panel, "Circle.draw()", "Hide Circle.draw"); return null; });
     awaitGone(panel, "Circle.draw()");
@@ -124,15 +127,80 @@ public final class TestStarter implements ApplicationStarter {
     picture(panel, "sample.png");
   }
 
+  private void testStored() throws Exception {
+    var panel = show("Stored", "entry");
+    var expected = """
+        Stored.entry()
+        exit key == null -> entry returns -1
+        loop i < 3
+        exit key.isEmpty() -> continue
+        Stored.work() -
+        Stored.log()
+        opt if it is onEvent
+        Stored.onEvent() -
+        Stored.work() + [shown above]
+        Stored.pass() -
+        Stored.log()
+        Stored.passAgain() -
+        opt task != null
+        Task.run()
+        Stored.pass() -
+        Stored.log()
+        Stored.passAgain()
+        Stored.lambda in entry() -
+        Stored.work() + [shown above]
+        opt when the lambda is run
+        Stored.work() + [shown above]
+        Shelf.keep()
+        opt when keep() runs it
+        Stored.onEvent() + [shown above]
+        Runnable.run() [N implementations]
+        opt not (key.length() > 3)
+        Stored.work() + [shown above]
+        """;
+    check("stored functions and exits", expected, text(panel).split("\n", 2)[1]
+        .replaceAll("\\d+ implementations", "N implementations"));
+    picture(panel, "stored.png");
+  }
+
+  private void testFolding() throws Exception {
+    var panel = show("Sample", "entry");
+    edt(() -> { field(panel, JSpinner.class).setValue(2); return null; });
+    await(panel, "Sample.helper() +\n");
+    hasNot(panel, "Sample.deep()");
+    edt(() -> { fold(panel, "Sample.helper()"); return null; });
+    await(panel, "Sample.helper() -\nSample.deep() +\n");
+    edt(() -> { fold(panel, "Sample.deep()"); return null; });
+    await(panel, "Sample.deep() -\nSample.deeper()");
+    edt(() -> { fold(panel, "Sample.helper()"); return null; });
+    awaitGone(panel, "Sample.deep()");
+  }
+
+  private void testSpring() throws Exception {
+    long begin = System.nanoTime();
+    var panel = show("org.springframework.context.support.AbstractApplicationContext", "refresh");
+    System.out.printf("Spring depth 4: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(panel));
+    has(panel, "AbstractApplicationContext.invokeBeanFactoryPostProcessors()");
+    has(panel, "AbstractApplicationContext.finishBeanFactoryInitialization()");
+    picture(panel, "spring.png");
+    begin = System.nanoTime();
+    edt(() -> { field(panel, JSpinner.class).setValue(6); return null; });
+    await(panel, "DefaultListableBeanFactory.");
+    System.out.printf("Spring depth 6: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(panel));
+  }
+
   private void testCaffeine() throws Exception {
     long begin = System.nanoTime();
     var panel = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "getIfPresent");
     System.out.printf("Caffeine depth 4: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
     has(panel, "BoundedLocalCache.scheduleDrainBuffers()");
-    has(panel, "PerformCleanupTask.run() async");
+    has(panel, "PerformCleanupTask.run() - async");
     has(panel, "BoundedLocalCache.maintenance()");
     hasNot(panel, " unresolved");
+    has(panel, "exit drainStatusOpaque() >= PROCESSING_TO_IDLE -> scheduleDrainBuffers returns\n");
     hasNot(panel, "BoundedLocalCache.windowMaximum()");
     edt(() -> {
       var hide = field(panel, JTextField.class);
@@ -146,6 +214,7 @@ public final class TestStarter implements ApplicationStarter {
     begin = System.nanoTime();
     edt(() -> { field(panel, JSpinner.class).setValue(10); return null; });
     await(panel, "FrequencySketch.frequency()");
+    has(panel, "BoundedLocalCache.onAccess()");
     System.out.printf("Caffeine depth 10: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
   }
@@ -222,6 +291,28 @@ public final class TestStarter implements ApplicationStarter {
         InputEvent.BUTTON1_DOWN_MASK, point.x, point.y, 1, false, MouseEvent.BUTTON1));
   }
 
+  /** Clicks the fold button beside the first call with the name. */
+  private static void fold(JComponent panel, String call) throws Exception {
+    var view = view(panel);
+    var foldAt = view.getClass().getDeclaredMethod("foldAt", Point.class);
+    foldAt.setAccessible(true);
+    var size = view.getPreferredSize();
+    for (int y = 0; y < size.height; y += 3) {
+      for (int x = 0; x < size.width; x += 3) {
+        var hit = (Record) foldAt.invoke(view, new Point(x, y));
+        if (hit == null) continue;
+        var lines = new StringBuilder();
+        describe(hit, lines);
+        if (!lines.toString().startsWith(call)) continue;
+        view.setSize(size);
+        view.dispatchEvent(new MouseEvent(view, MouseEvent.MOUSE_CLICKED, 0,
+            InputEvent.BUTTON1_DOWN_MASK, x, y, 1, false, MouseEvent.BUTTON1));
+        return;
+      }
+    }
+    throw new AssertionError("No fold button for " + call);
+  }
+
   /** Builds the call's real menu and presses an item; a popup cannot be shown without a screen. */
   private static void menu(JComponent panel, String call, String... path) throws Exception {
     var view = view(panel);
@@ -265,10 +356,16 @@ public final class TestStarter implements ApplicationStarter {
       case "Call" -> {
         var note = values.get("note").toString();
         lines.append(values.get("className")).append('.').append(values.get("methodName"))
-            .append("()").append(note.isEmpty() ? "" : " [" + note + "]")
+            .append("()").append(switch (values.get("fold").toString()) {
+              case "OPEN" -> " -";
+              case "CLOSED" -> " +";
+              default -> "";
+            }).append(note.isEmpty() ? "" : " [" + note + "]")
             .append(values.get("async").equals(true) ? " async" : "").append('\n');
       }
       case "Fragment" -> lines.append(values.get("kind")).append(' ');
+      case "Exit" -> lines.append("exit ").append(values.get("condition")).append(" -> ")
+          .append(values.get("label")).append('\n');
       case "Section" -> lines.append(values.get("label")).append('\n');
       default -> {}
     }

@@ -19,8 +19,12 @@ final class DiagramView extends JComponent {
   private static final Color HOVER = new JBColor(new Color(0xE7EFFD), new Color(0x2E436E));
   private static final Color BAR = new JBColor(new Color(0xD5E1FB), new Color(0x35538F));
 
+  private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
+
   /** An arrow's row. */
   record Arrow(Call call, int y, int x1, int x2, Rectangle bounds) {}
+  /** The line for a return, throw, break or continue. */
+  private record Stop(Exit exit, int x, int baseline, Rectangle bounds) {}
   /** The outline of a fragment, or the divider of its later sections. */
   private record Box(Rectangle bounds, String kind, String label, boolean divider) {}
   /** The span in which a method is running. */
@@ -32,7 +36,10 @@ final class DiagramView extends JComponent {
   private final int loop = JBUI.scale(26);
   private final int pad = JBUI.scale(8);
   private final int[] columns;
+  /** How many calls are running on each lifeline at the current y, during layout. */
+  private final int[] running;
   private final List<Arrow> arrows = new ArrayList<>();
+  private final List<Stop> stops = new ArrayList<>();
   private final List<Box> boxes = new ArrayList<>();
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
@@ -47,6 +54,7 @@ final class DiagramView extends JComponent {
     setBackground(UIUtil.getPanelBackground());
     metrics = getFontMetrics(getFont());
     columns = layoutColumns();
+    running = new int[columns.length];
     width = columns[columns.length - 1] + metrics.stringWidth(lastName()) / 2 + 3 * pad;
     y = pad;
     layout(diagram.items(), 0);
@@ -77,7 +85,7 @@ final class DiagramView extends JComponent {
     for (var item : items) {
       switch (item) {
         case Call call -> {
-          int label = metrics.stringWidth(call.label()) + 4 * pad;
+          int label = labelWidth(call) + 4 * pad;
           int low = Math.min(call.from(), call.to());
           int high = Math.max(call.from(), call.to());
           if (low == high) {
@@ -89,6 +97,7 @@ final class DiagramView extends JComponent {
           widen(call.body(), gaps);
         }
         case Fragment fragment -> fragment.sections().forEach(s -> widen(s.items(), gaps));
+        case Exit exit -> {} // may cross the lifelines
       }
     }
   }
@@ -100,17 +109,62 @@ final class DiagramView extends JComponent {
       var bounds = switch (item) {
         case Call call -> layoutCall(call, nesting);
         case Fragment fragment -> layoutFragment(fragment, nesting);
+        case Exit exit -> layoutExit(exit);
       };
       extent = (extent == null) ? bounds : extent.union(bounds);
     }
     return (extent == null) ? new Rectangle(columns[0], y, 0, 0) : extent;
   }
 
+  /** The middle of the lifeline's innermost bar, which steps right with each nested call. */
+  private int innermost(int lane) {
+    return columns[lane] + Math.max(0, running[lane] - 1) * pad / 2;
+  }
+
+  private Rectangle layoutExit(Exit exit) {
+    int height = metrics.getHeight() + pad;
+    var bounds = new Rectangle(innermost(exit.lane()), y, metrics.stringWidth(exit.text()) + 4 * pad,
+        height);
+    stops.add(new Stop(exit, bounds.x, y + pad / 2 + metrics.getAscent(), bounds));
+    y += height;
+    width = Math.max(width, bounds.x + bounds.width + 2 * pad);
+    return bounds;
+  }
+
+  /** The label with its fold button, if any. */
+  private int labelWidth(Call call) {
+    return metrics.stringWidth(call.label()) + (call.fold() == Fold.NONE ? 0 : button() + pad / 2);
+  }
+
+  private int button() {
+    return metrics.getAscent();
+  }
+
+  private int labelX(Arrow arrow) {
+    return (arrow.x1() == arrow.x2()) ? arrow.x1() + pad / 2 + loop + pad / 2
+        : Math.min(arrow.x1(), arrow.x2())
+            + (Math.abs(arrow.x2() - arrow.x1()) - labelWidth(arrow.call())) / 2;
+  }
+
+  private Rectangle buttonBounds(Arrow arrow) {
+    return new Rectangle(labelX(arrow), arrow.y() - pad / 2 - button() + 1, button(), button());
+  }
+
+  /** Returns the call whose fold button is at the point, or null. */
+  Call foldAt(Point point) {
+    var arrow = arrowAt(point);
+    if (arrow == null || arrow.call().fold() == Fold.NONE) return null;
+    var bounds = buttonBounds(arrow);
+    bounds.grow(pad / 4, pad / 4);
+    return bounds.contains(point) ? arrow.call() : null;
+  }
+
   private Rectangle layoutCall(Call call, int nesting) {
-    int x1 = columns[call.from()];
-    int x2 = columns[call.to()];
-    int text = metrics.stringWidth(call.label());
-    boolean self = (x1 == x2);
+    boolean self = (call.from() == call.to());
+    int bar = columns[call.to()] + running[call.to()] * pad / 2;
+    int x1 = innermost(call.from());
+    int x2 = self ? x1 : bar;
+    int text = labelWidth(call);
     int left = Math.min(x1, x2);
     int extent = self ? loop + 2 * pad + text : Math.max(Math.abs(x2 - x1), text + 2 * pad);
     var bounds = new Rectangle(left, y, extent, row);
@@ -120,10 +174,12 @@ final class DiagramView extends JComponent {
     if (call.body().isEmpty()) return bounds;
 
     int start = y - pad;
+    running[call.to()]++;
     var inner = layout(call.body(), nesting);
+    running[call.to()]--;
     y += pad;
     int half = pad / 2;
-    bars.add(new Bar(new Rectangle(x2 - half, start, 2 * half, y - pad - start)));
+    bars.add(new Bar(new Rectangle(bar - half, start, 2 * half, y - pad - start)));
     return bounds.union(inner);
   }
 
@@ -177,6 +233,8 @@ final class DiagramView extends JComponent {
   }
 
   @Override public String getToolTipText(MouseEvent event) {
+    var fold = foldAt(event.getPoint());
+    if (fold != null) return (fold.fold() == Fold.OPEN) ? "Collapse" : "Expand";
     var call = callAt(event.getPoint());
     return (call == null) ? null
         : call.className() + "." + call.methodName() + (call.async() ? " (as a task)" : "");
@@ -204,7 +262,7 @@ final class DiagramView extends JComponent {
     var solid = g.getStroke();
     var dashed = new BasicStroke(1, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10,
         new float[] {4, 4}, 0);
-    for (var bar : bars) {
+    for (var bar : bars.reversed()) {
       if (!bar.bounds().intersects(clip)) continue;
       g.setColor(BAR);
       g.fill(bar.bounds());
@@ -213,6 +271,15 @@ final class DiagramView extends JComponent {
     }
     for (var box : boxes) {
       if (box.bounds().intersects(clip)) paintBox(g, box, solid, dashed);
+    }
+    for (var stop : stops) {
+      if (!stop.bounds().intersects(clip)) continue;
+      int half = pad / 2;
+      int middle = stop.baseline() - metrics.getAscent() / 2 + 1;
+      g.setColor(STOP);
+      g.drawLine(stop.x() - half, middle - half, stop.x() + half, middle + half);
+      g.drawLine(stop.x() - half, middle + half, stop.x() + half, middle - half);
+      text(g, stop.exit().text(), stop.x() + 2 * pad, stop.baseline(), STOP);
     }
     for (var arrow : arrows) {
       if (arrow.bounds().intersects(clip)) paintArrow(g, arrow, solid, dashed);
@@ -245,7 +312,7 @@ final class DiagramView extends JComponent {
     int half = pad / 2;
     int tip;
     int direction;
-    int label;
+    int label = labelX(arrow);
     int labelY = arrow.y() - half;
     g.setColor(ARROW);
     g.setStroke(arrow.call().async() ? dashed : solid);
@@ -257,18 +324,30 @@ final class DiagramView extends JComponent {
       g.drawLine(x, arrow.y(), x + loop, arrow.y());
       tip = x;
       direction = -1;
-      label = x + loop + half;
     } else {
       direction = (arrow.x2() > arrow.x1()) ? 1 : -1;
       tip = arrow.x2() - direction * half;
       g.drawLine(arrow.x1() + direction * half, arrow.y(), tip, arrow.y());
-      label = Math.min(arrow.x1(), arrow.x2())
-          + (Math.abs(arrow.x2() - arrow.x1()) - metrics.stringWidth(arrow.call().label())) / 2;
     }
     g.setStroke(solid);
     int back = tip - direction * pad;
     g.fillPolygon(new int[] {tip, back, back},
         new int[] {arrow.y(), arrow.y() - half, arrow.y() + half}, 3);
+    if (arrow.call().fold() != Fold.NONE) {
+      var button = buttonBounds(arrow);
+      g.setColor(getBackground());
+      g.fill(button);
+      g.setColor(ARROW);
+      g.drawRect(button.x, button.y, button.width - 1, button.height - 1);
+      int middleX = button.x + button.width / 2;
+      int middleY = button.y + button.height / 2;
+      int arm = button.width / 4;
+      g.drawLine(middleX - arm, middleY, middleX + arm, middleY);
+      if (arrow.call().fold() == Fold.CLOSED) {
+        g.drawLine(middleX, middleY - arm, middleX, middleY + arm);
+      }
+      label += button.width + half;
+    }
     text(g, arrow.call().label(), label, labelY, UIUtil.getLabelForeground());
   }
 

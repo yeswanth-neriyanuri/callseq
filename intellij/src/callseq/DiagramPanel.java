@@ -1,6 +1,6 @@
 package callseq;
 
-import callseq.Diagram.Call;
+import callseq.Diagram.*;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ModalityState;
@@ -26,6 +26,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final Project project;
   private final SmartPsiElementPointer<PsiMethod> start;
   private final Set<String> chosen = new LinkedHashSet<>();
+  private final Map<String, Boolean> folds = new HashMap<>();
   private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
   private final JBTextField hide = new JBTextField(30);
   private final JBLabel status = new JBLabel();
@@ -75,11 +76,12 @@ final class DiagramPanel extends JPanel implements Disposable {
     int levels = (Integer) depth.getValue();
     var filter = excluded;
     var classes = java.util.List.copyOf(chosen);
+    var toggled = Map.copyOf(folds);
     status.setText("Reading the code…");
     ReadAction.nonBlocking(() -> {
           var method = start.getElement();
           return (method == null) ? Optional.<Diagram>empty()
-              : Optional.of(new Analyzer(project, levels, filter, classes).analyze(method));
+              : Optional.of(new Analyzer(project, levels, filter, classes, toggled).analyze(method));
         })
         .inSmartMode(project)
         .expireWith(this)
@@ -105,8 +107,11 @@ final class DiagramPanel extends JPanel implements Disposable {
         if (e.isPopupTrigger()) popup(e);
       }
       @Override public void mouseClicked(MouseEvent e) {
+        if (!SwingUtilities.isLeftMouseButton(e)) return;
+        var fold = view.foldAt(e.getPoint());
         var call = view.callAt(e.getPoint());
-        if (call != null && SwingUtilities.isLeftMouseButton(e)) open(call.target());
+        if (fold != null) toggle(fold);
+        else if (call != null) open(call.target());
       }
     };
     view.addMouseListener(mouse);
@@ -125,6 +130,12 @@ final class DiagramPanel extends JPanel implements Disposable {
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
   }
 
+  /** Opens a call one level past the depth, or closes it. */
+  private void toggle(Call call) {
+    folds.put(call.path(), call.fold() == Fold.CLOSED);
+    refresh();
+  }
+
   private void popup(MouseEvent event) {
     var call = view.callAt(event.getPoint());
     if (call != null) menu(call).show(view, event.getX(), event.getY());
@@ -135,10 +146,13 @@ final class DiagramPanel extends JPanel implements Disposable {
     var menu = new JBPopupMenu();
     item(menu, "Go to Method", () -> open(call.target()));
     item(menu, "Go to Where It Is Called", () -> open(call.site()));
-    item(menu, "New Diagram from Here", () -> {
-      var method = ReadAction.computeBlocking(call.target()::getElement);
-      if (method != null) SequenceToolWindow.open(project, method);
-    });
+    if (ReadAction.computeBlocking(call.target()::getElement) instanceof PsiMethod method
+        && ReadAction.computeBlocking(method::getBody) != null) {
+      item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method));
+    }
+    if (call.fold() != Fold.NONE) {
+      item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
+    }
     menu.addSeparator();
     item(menu, "Hide " + name, () -> addHidden("^" + name.replace(".", "\\.") + "$"));
     item(menu, "Hide Everything in " + call.className(),

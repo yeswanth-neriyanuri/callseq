@@ -1,7 +1,6 @@
 package callseq;
 
 import com.intellij.psi.PsiElement;
-import com.intellij.psi.PsiMethod;
 import com.intellij.psi.SmartPsiElementPointer;
 import java.util.List;
 import java.util.Set;
@@ -14,10 +13,22 @@ record Diagram(String title, List<String> lifelines, List<Item> items, int calls
 
   /** An arrow from one lifeline to another, with the calls that the method goes on to make. */
   record Call(int from, int to, String className, String methodName, String note, boolean async,
-      SmartPsiElementPointer<PsiMethod> target, SmartPsiElementPointer<PsiElement> site,
-      List<Implementation> implementations, List<Item> body) implements Item {
+      SmartPsiElementPointer<PsiElement> target, SmartPsiElementPointer<PsiElement> site,
+      List<Implementation> implementations, String path, Fold fold, List<Item> body)
+      implements Item {
     String label() {
-      return methodName + "()" + (note.isEmpty() ? "" : " [" + note + "]");
+      return methodName + (methodName.startsWith("lambda") ? "" : "()")
+          + (note.isEmpty() ? "" : " [" + note + "]");
+    }
+  }
+
+  /** Whether a call's body is shown, hidden, or has nothing to show. */
+  enum Fold { NONE, OPEN, CLOSED }
+
+  /** A return, throw, break or continue that skips calls drawn further down. */
+  record Exit(int lane, String label, String condition, boolean loopOnly) implements Item {
+    String text() {
+      return condition.isEmpty() ? label : "if " + condition + ": " + label;
     }
   }
 

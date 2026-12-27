@@ -6,7 +6,9 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.roots.ProjectFileIndex;
 import com.intellij.psi.*;
 import com.intellij.psi.search.GlobalSearchScope;
+import com.intellij.psi.search.LocalSearchScope;
 import com.intellij.psi.search.searches.OverridingMethodsSearch;
+import com.intellij.psi.search.searches.ReferencesSearch;
 import com.intellij.psi.util.*;
 import java.util.*;
 import java.util.function.Predicate;
@@ -14,30 +16,42 @@ import java.util.stream.Stream;
 
 /**
  * Follows the calls that a method makes into the project's own source. Trivial getters are left
- * out. An abstract call is followed when it has one implementation, or when one was chosen.
+ * out. An abstract call is followed when it has one implementation, or when one was chosen. A
+ * lambda or task is followed to where it is run, through variables and arguments.
  * Requires a read action and finished indexes.
  */
 final class Analyzer {
   static final int MAX_CALLS = 5_000;
   static final int MAX_LABEL = 70;
 
+  /** A body that a call can reach, with what is known of the functions passed to it. */
+  private record Code(PsiParameterListOwner element, Map<PsiParameter, List<Code>> functions) {}
+
   private final Project project;
   private final int maxDepth;
   private final Predicate<String> excluded;
   private final List<PsiClass> chosen;
+  private final Map<String, Boolean> folds;
 
   private final Map<PsiClass, Integer> lifelines = new LinkedHashMap<>();
   private final Map<PsiMethod, List<PsiMethod>> overriders = new HashMap<>();
-  private final Map<PsiMethod, Integer> expanded = new HashMap<>();
-  private final Deque<PsiMethod> stack = new ArrayDeque<>();
+  private final Map<PsiVariable, List<PsiExpression>> assigned = new HashMap<>();
+  private final Map<Code, Integer> expanded = new HashMap<>();
+  private final Deque<PsiElement> stack = new ArrayDeque<>();
   private final Set<String> unresolved = new TreeSet<>();
+  /** The bodies drawn since the enclosing call began, to not draw a passed function twice. */
+  private Set<PsiElement> ran = new HashSet<>();
+  private boolean includeTests;
   private boolean truncated;
   private int calls;
 
-  Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen) {
+  /** Folds maps a call's path to whether the user opened or closed it, overriding the depth. */
+  Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen,
+      Map<String, Boolean> folds) {
     this.project = project;
     this.maxDepth = maxDepth;
     this.excluded = excluded;
+    this.folds = folds;
     var scope = GlobalSearchScope.projectScope(project);
     this.chosen = chosen.stream()
         .map(name -> JavaPsiFacade.getInstance(project).findClass(name, scope))
@@ -45,83 +59,186 @@ final class Analyzer {
   }
 
   Diagram analyze(PsiMethod start) {
-    var root = call(0, start, start, 0, false);
+    includeTests = isTest(start);
+    var root = call(0, new Code(start, Map.of()), start, start, 0, false, "");
     var names = Stream.concat(Stream.of("Caller"),
         lifelines.keySet().stream().map(Analyzer::nameOf)).toList();
     return new Diagram(nameOf(start.getContainingClass()) + "." + start.getName(),
         names, List.of(root), calls, unresolved, truncated);
   }
 
-  private Call call(int from, PsiMethod declared, PsiElement site, int depth, boolean async) {
+  /** The declared method is the one named at the call, or null for a lambda. */
+  private Call call(int from, Code code, PsiMethod declared, PsiElement site, int depth,
+      boolean async, String path) {
     ProgressManager.checkCanceled();
-    // The starting method is drawn as asked for, even if another implementation was chosen
-    var method = (depth == 0) ? declared : resolve(declared);
-    var owner = method.getContainingClass();
+    var element = code.element();
+    var owner = ownerOf(element);
     int to = lifelines.computeIfAbsent(owner, c -> lifelines.size() + 1);
-    int remaining = maxDepth - depth - 1;
-    var others = implementations(declared);
+    int remaining = Math.max(0, maxDepth - depth - 1);
+    var others = (declared == null) ? List.<PsiMethod>of() : implementations(declared);
     calls++;
+    ran.add(element);
 
     var note = "";
+    var fold = Fold.NONE;
     List<Item> body = List.of();
-    if (isAbstract(method)) {
-      note = others.size() + " implementations";
-    } else if (stack.contains(method)) {
+    if (element instanceof PsiMethod method && isAbstract(method)) {
+      note = others.size() + (others.size() == 1 ? " implementation" : " implementations");
+    } else if (stack.contains(element)) {
       note = "recursive";
-    } else if (expanded.getOrDefault(method, -1) >= remaining) {
-      note = scan(method, to, depth, true).isEmpty() ? "" : "shown above";
-    } else if (calls >= MAX_CALLS) {
+    } else if (depth > 0 && calls >= MAX_CALLS) {
       truncated = true;
       note = "not followed";
-    } else if (remaining <= 0) {
-      note = scan(method, to, depth, true).isEmpty() ? "" : "more, raise depth";
     } else {
-      expanded.put(method, remaining);
-      body = scan(method, to, depth, false);
+      boolean repeated = expanded.getOrDefault(code, -1) >= remaining;
+      if (depth == 0 || folds.getOrDefault(path, remaining > 0 && !repeated)) {
+        expanded.merge(code, remaining, Math::max);
+        body = scan(code, to, depth, false, path);
+        fold = (body.isEmpty() || depth == 0) ? Fold.NONE : Fold.OPEN;
+      } else if (!scan(code, to, depth, true, path).isEmpty()) {
+        fold = Fold.CLOSED;
+        if (repeated && !folds.containsKey(path)) note = "shown above";
+      }
     }
-    if (note.isEmpty() && method.equals(declared) && !others.isEmpty()) {
+    if (note.isEmpty() && element.equals(declared) && !others.isEmpty()) {
       note = "+" + others.size() + (others.size() == 1 ? " override" : " overrides");
     }
 
     var pointers = SmartPointerManager.getInstance(project);
-    var name = (method.isConstructor() ? "new " : "") + method.getName();
-    return new Call(from, to, nameOf(owner), name, note, async,
-        pointers.createSmartPsiElementPointer(method), pointers.createSmartPsiElementPointer(site),
+    return new Call(from, to, nameOf(owner), nameOf(element), note, async,
+        pointers.createSmartPsiElementPointer((PsiElement) element),
+        pointers.createSmartPsiElementPointer(site),
         others.stream().map(PsiMethod::getContainingClass)
             .filter(c -> c.getQualifiedName() != null)
             .map(c -> new Implementation(c.getQualifiedName(), nameOf(c)))
             .distinct().sorted(Comparator.comparing(Implementation::name)).toList(),
-        body);
+        path, fold, body);
   }
 
   /** Returns the calls in a body; a probe only finds out whether there are any. */
-  private List<Item> scan(PsiMethod method, int self, int depth, boolean probe) {
-    stack.push(method);
+  private List<Item> scan(Code code, int self, int depth, boolean probe, String path) {
+    stack.push(code.element());
     try {
-      var scanner = new BodyScanner(self, depth, probe);
-      return scanner.capture(() -> method.getBody().accept(scanner));
+      var scanner = new BodyScanner(code, self, depth, probe, path);
+      var items = scanner.capture(() -> scanner.visit(code.element().getBody()));
+      scanner.finishStored();
+      return probe ? items : prune(items, false, false);
     } finally {
       stack.pop();
     }
   }
 
+  /**
+   * Drops the exits that skip nothing, then whatever is left empty.
+   *
+   * @param follows whether calls are drawn after these items
+   * @param loops whether calls are drawn after these items in the enclosing loop
+   */
+  private static List<Item> prune(List<Item> items, boolean follows, boolean loops) {
+    var result = new ArrayDeque<Item>();
+    for (var item : items.reversed()) {
+      switch (item) {
+        case Call call -> {
+          result.addFirst(call);
+          follows = loops = true;
+        }
+        case Exit exit -> {
+          if (exit.loopOnly() ? loops : follows) result.addFirst(exit);
+        }
+        case Fragment fragment -> {
+          boolean hasCall = hasCall(fragment);
+          boolean loop = fragment.kind().equals("loop");
+          boolean after = follows || (loop && hasCall);
+          boolean afterInLoop = loop ? hasCall : loops;
+          var sections = fragment.sections().stream()
+              .map(s -> new Section(s.label(), prune(s.items(), after, afterInLoop))).toList();
+          var kept = simplify(fragment.kind(), sections);
+          if (kept != null) result.addFirst(kept);
+          follows |= hasCall;
+          loops |= hasCall;
+        }
+      }
+    }
+    return List.copyOf(result);
+  }
+
+  /** Removes an empty branch, and turns a guard clause into a single line. */
+  private static Item simplify(String kind, List<Section> sections) {
+    var first = sections.get(0);
+    if (sections.size() == 2) {
+      if (first.items().isEmpty()) {
+        first = new Section("not (" + first.label() + ")", sections.get(1).items());
+      } else if (!sections.get(1).items().isEmpty()) {
+        return new Fragment(kind, sections);
+      }
+      kind = "opt";
+    }
+    if (first.items().isEmpty()) return null;
+    if (kind.equals("opt") && first.items().size() == 1
+        && first.items().get(0) instanceof Exit exit && exit.condition().isEmpty()) {
+      return new Exit(exit.lane(), exit.label(), first.label(), exit.loopOnly());
+    }
+    return new Fragment(kind, List.of(first));
+  }
+
+  private static boolean hasCall(Item item) {
+    return switch (item) {
+      case Call call -> true;
+      case Exit exit -> false;
+      case Fragment fragment -> fragment.sections().stream()
+          .flatMap(s -> s.items().stream()).anyMatch(Analyzer::hasCall);
+    };
+  }
+
   private final class BodyScanner extends JavaRecursiveElementVisitor {
+    final Code code;
     final int self;
     final int depth;
     final boolean probe;
+    final String path;
+    /** Lambdas put in a variable, drawn where they are written only if nothing here runs them. */
+    final Map<PsiLambdaExpression, List<Item>> stored = new LinkedHashMap<>();
     List<Item> out = new ArrayList<>();
+    /** What a return statement leaves. */
+    String exiting;
 
-    BodyScanner(int self, int depth, boolean probe) {
+    BodyScanner(Code code, int self, int depth, boolean probe, String path) {
+      this.code = code;
       this.self = self;
       this.depth = depth;
       this.probe = probe;
+      this.path = path;
+      this.exiting = nameOf(code.element());
     }
 
-    void emit(PsiMethod method, PsiElement site, boolean async) {
-      if (isHidden(resolve(method))) return;
-      out.add(probe
-          ? new Fragment("", List.of())
-          : call(self, method, site, depth + 1, async));
+    /** Draws a call to a body, and returns it unless hidden; a probe only leaves a mark. */
+    Call emit(Code target, PsiMethod declared, PsiElement site, boolean async) {
+      if (isHidden(target.element())) return null;
+      if (probe) {
+        out.add(new Fragment("", List.of()));
+        return null;
+      }
+      int offset = site.getTextRange().getEndOffset()
+          - code.element().getTextRange().getStartOffset();
+      var call = call(self, target, declared, site, depth + 1, async,
+          path + "/" + offset + ":" + nameOf(target.element()));
+      out.add(call);
+      return call;
+    }
+
+    void finishStored() {
+      stored.forEach((lambda, items) -> {
+        if (!ran.contains(lambda)) items.addAll(inline(lambda));
+      });
+    }
+
+    /** The calls of a lambda, whose own returns do not leave this method. */
+    List<Item> inline(PsiLambdaExpression lambda) {
+      var outer = exiting;
+      exiting = "lambda";
+      var items = capture(() -> visit(lambda.getBody()));
+      exiting = outer;
+      return probe ? items : prune(items, false, false);
     }
 
     List<Item> capture(Runnable action) {
@@ -158,8 +275,29 @@ final class Analyzer {
     }
 
     @Override public void visitMethodCallExpression(PsiMethodCallExpression expression) {
-      visit(expression.getMethodExpression().getQualifierExpression());
-      invoke(expression, expression.resolveMethod(), expression.getArgumentList());
+      var qualifier = expression.getMethodExpression().getQualifierExpression();
+      visit(qualifier);
+      var method = expression.resolveMethod();
+      if (qualifier != null && method != null
+          && method.equals(LambdaUtil.getFunctionalInterfaceMethod(method.getContainingClass()))) {
+        var functions = functions(qualifier, method, code.functions(), new HashSet<>());
+        if (functions != null || isTask(method)) {
+          for (var argument : expression.getArgumentList().getExpressions()) visit(argument);
+          if (functions == null) {
+            // Something from a queue, say: offer the project's classes that it could be
+            if (!implementations(method).isEmpty()) emit(resolve(method, null), method, expression, false);
+          } else if (functions.size() == 1) {
+            emit(functions.get(0), null, expression, false);
+          } else {
+            for (var function : functions) {
+              fragment("opt", "if it is " + nameOf(function.element()),
+                  () -> emit(function, null, expression, false));
+            }
+          }
+          return;
+        }
+      }
+      invoke(expression, method, expression.getArgumentList());
     }
 
     @Override public void visitNewExpression(PsiNewExpression expression) {
@@ -186,40 +324,85 @@ final class Analyzer {
       }
       if (method == null) {
         if (!probe) unresolved.add(shorten(site));
-      } else if (isSource(method)) {
-        emit(method, site, false);
-      } else {
-        for (var argument : arguments) handOff(argument);
-      }
-      for (var argument : arguments) {
-        if (argument instanceof PsiFunctionalExpression) visit(argument);
-      }
-    }
-
-    /** Follows a task given to the library, such as executor.execute(task), into its run(). */
-    void handOff(PsiExpression argument) {
-      if (argument instanceof PsiFunctionalExpression) return;
-      var type = PsiUtil.resolveClassInClassTypeOnly(argument.getType());
-      if (type == null) return;
-      for (var name : List.of("java.lang.Runnable", "java.util.concurrent.Callable")) {
-        if (!InheritanceUtil.isInheritor(type, name)) continue;
-        var task = JavaPsiFacade.getInstance(project).findClass(name, type.getResolveScope());
-        if (task == null) continue;
-        var method = MethodSignatureUtil.findMethodBySuperMethod(type, task.getMethods()[0], true);
-        if (method != null && isSource(method)) emit(method, argument, true);
+        for (var argument : arguments) {
+          if (argument instanceof PsiFunctionalExpression) visit(argument);
+        }
         return;
       }
+
+      var functions = new ArrayList<List<Code>>();
+      for (int i = 0; i < arguments.length; i++) {
+        var sam = functionType(method, i);
+        functions.add((sam == null) ? null
+            : functions(arguments[i], sam, code.functions(), new HashSet<>()));
+      }
+      boolean source = isSource(method);
+      var before = ran;
+      ran = new HashSet<>();
+      var call = source ? emit(resolve(method, functions), method, site, false) : null;
+      boolean drawnAbove = call != null
+          && (call.note().equals("shown above") || call.note().equals("recursive"));
+      for (int i = 0; i < arguments.length; i++) {
+        var argument = arguments[i];
+        var passed = (functions.get(i) == null) ? List.<Code>of() : functions.get(i);
+        if (drawnAbove || passed.stream().anyMatch(f -> ran.contains(f.element()))) continue;
+        if (argument instanceof PsiFunctionalExpression) {
+          visit(argument);
+        } else if (!source && isTask(functionType(method, i))) {
+          for (var function : passed) emit(function, null, argument, true);
+        } else if (!source || call != null) {
+          for (var function : passed) {
+            fragment("opt", "when " + method.getName() + "() runs it",
+                () -> emit(function, null, argument, false));
+          }
+        }
+      }
+      ran.addAll(before);
     }
 
     @Override public void visitLambdaExpression(PsiLambdaExpression expression) {
-      fragment("opt", "when the lambda is run", () -> visit(expression.getBody()));
+      var label = "when the lambda is run";
+      var parent = PsiUtil.skipParenthesizedExprUp(expression.getParent());
+      if (!probe && (parent instanceof PsiVariable || parent instanceof PsiAssignmentExpression)) {
+        var items = new ArrayList<Item>();
+        stored.put(expression, items);
+        out.add(new Fragment("opt", List.of(new Section(label, items))));
+      } else {
+        fragment("opt", label, () -> out.addAll(inline(expression)));
+      }
     }
 
     @Override public void visitMethodReferenceExpression(PsiMethodReferenceExpression expression) {
       visit(expression.getQualifierExpression());
       if (expression.resolve() instanceof PsiMethod method && isSource(method)) {
-        fragment("opt", "when the method reference is run", () -> emit(method, expression, false));
+        fragment("opt", "when the method reference is run",
+            () -> emit(resolve(method, null), method, expression, false));
       }
+    }
+
+    void exit(String label, boolean loopOnly) {
+      if (!probe) out.add(new Exit(self, label, "", loopOnly));
+    }
+
+    @Override public void visitReturnStatement(PsiReturnStatement statement) {
+      super.visitReturnStatement(statement);
+      var value = statement.getReturnValue();
+      exit(exiting + " returns" + ((value == null) ? "" : " " + shorten(value, 30)), false);
+    }
+
+    @Override public void visitThrowStatement(PsiThrowStatement statement) {
+      super.visitThrowStatement(statement);
+      var type = PsiUtil.resolveClassInClassTypeOnly(
+          (statement.getException() == null) ? null : statement.getException().getType());
+      exit(exiting + " throws" + ((type == null) ? "" : " " + nameOf(type)), false);
+    }
+
+    @Override public void visitBreakStatement(PsiBreakStatement statement) {
+      if (statement.findExitedStatement() instanceof PsiLoopStatement) exit("break", true);
+    }
+
+    @Override public void visitContinueStatement(PsiContinueStatement statement) {
+      exit("continue", true);
     }
 
     /** A local or anonymous class's body runs later, if at all, so it is not entered. */
@@ -306,6 +489,16 @@ final class Analyzer {
   }
 
   /** Picks the body that a call reaches: a chosen class's, or an only implementation. */
+  private Code resolve(PsiMethod method, List<List<Code>> arguments) {
+    var target = resolve(method);
+    var functions = new HashMap<PsiParameter, List<Code>>();
+    var parameters = target.getParameterList().getParameters();
+    for (int i = 0; arguments != null && i < Math.min(parameters.length, arguments.size()); i++) {
+      if (arguments.get(i) != null) functions.put(parameters[i], arguments.get(i));
+    }
+    return new Code(target, functions);
+  }
+
   private PsiMethod resolve(PsiMethod method) {
     if (!PsiUtil.canBeOverridden(method)) return method;
     for (var type : chosen) {
@@ -315,9 +508,96 @@ final class Analyzer {
     }
     if (isAbstract(method)) {
       var candidates = implementations(method);
-      if (candidates.size() == 1) return candidates.get(0);
+      // A library interface has implementations elsewhere too, so an only one proves nothing
+      if (candidates.size() == 1 && isSource(method)) return candidates.get(0);
     }
     return method;
+  }
+
+  /**
+   * Finds the functions that an expression can hold, by following variables to what is assigned.
+   * Returns null if that is unknown, and an empty list if it can only be null.
+   */
+  private List<Code> functions(PsiExpression expression, PsiMethod sam,
+      Map<PsiParameter, List<Code>> known, Set<PsiVariable> seen) {
+    var value = PsiUtil.skipParenthesizedExprDown(expression);
+    if (value instanceof PsiTypeCastExpression cast) {
+      return functions(cast.getOperand(), sam, known, seen);
+    }
+    if (value instanceof PsiLambdaExpression lambda) {
+      // Only what the lambda captures, so that equal lambdas compare equal
+      var captured = new HashMap<PsiParameter, List<Code>>();
+      for (var reference : PsiTreeUtil.findChildrenOfType(lambda, PsiReferenceExpression.class)) {
+        if (reference.resolve() instanceof PsiParameter p && known.containsKey(p)) {
+          captured.put(p, known.get(p));
+        }
+      }
+      return List.of(new Code(lambda, captured));
+    }
+    if (value instanceof PsiMethodReferenceExpression reference) {
+      return (reference.resolve() instanceof PsiMethod method && isSource(method))
+          ? List.of(resolve(method, null)) : null;
+    }
+    if (value instanceof PsiConditionalExpression conditional) {
+      return merge(Stream.of(conditional.getThenExpression(), conditional.getElseExpression())
+          .map(branch -> functions(branch, sam, known, seen)).toList());
+    }
+    if (value == null) return null;
+    if (PsiTypes.nullType().equals(value.getType())) return List.of();
+
+    var type = PsiUtil.resolveClassInClassTypeOnly(value.getType());
+    if (type != null && InheritanceUtil.isInheritorOrSelf(type, sam.getContainingClass(), true)) {
+      var method = MethodSignatureUtil.findMethodBySuperMethod(type, sam, true);
+      if (method != null && method.getBody() != null && isSource(method)) {
+        return List.of(new Code(method, Map.of()));
+      }
+    }
+    if (!(value instanceof PsiReferenceExpression reference)
+        || !(reference.resolve() instanceof PsiVariable variable)) return null;
+    if (variable instanceof PsiParameter parameter) return known.get(parameter);
+    if (!seen.add(variable)) return List.of();
+    var values = assignedTo(variable);
+    var scope = (variable instanceof PsiField) ? Map.<PsiParameter, List<Code>>of() : known;
+    return values.isEmpty() ? null
+        : merge(values.stream().map(v -> functions(v, sam, scope, seen)).toList());
+  }
+
+  private static List<Code> merge(List<List<Code>> branches) {
+    var found = branches.stream().filter(Objects::nonNull).flatMap(List::stream).distinct().toList();
+    return (found.isEmpty() && branches.contains(null)) ? null : found;
+  }
+
+  /** The values given to a variable in its own file. */
+  private List<PsiExpression> assignedTo(PsiVariable variable) {
+    var values = assigned.get(variable);
+    if (values != null) return values;
+    values = new ArrayList<>();
+    if (variable.getContainingFile() instanceof PsiJavaFile file
+        && !(file instanceof PsiCompiledElement)) {
+      if (variable.getInitializer() != null) values.add(variable.getInitializer());
+      for (var reference : ReferencesSearch.search(variable, new LocalSearchScope(file)).findAll()) {
+        if (PsiUtil.skipParenthesizedExprUp(reference.getElement().getParent())
+                instanceof PsiAssignmentExpression assignment
+            && assignment.getRExpression() != null
+            && PsiTreeUtil.isAncestor(assignment.getLExpression(), reference.getElement(), false)) {
+          values.add(assignment.getRExpression());
+        }
+      }
+    }
+    assigned.put(variable, values);
+    return values;
+  }
+
+  /** The method that a parameter's functional interface declares, or null if it is not one. */
+  private PsiMethod functionType(PsiMethod method, int index) {
+    var parameter = method.getParameterList().getParameter(index);
+    return (parameter == null) ? null
+        : LambdaUtil.getFunctionalInterfaceMethod(parameter.getType());
+  }
+
+  private static boolean isTask(PsiMethod sam) {
+    return sam != null && Set.of("java.lang.Runnable", "java.util.concurrent.Callable")
+        .contains(String.valueOf(sam.getContainingClass().getQualifiedName()));
   }
 
   private List<PsiMethod> implementations(PsiMethod method) {
@@ -326,7 +606,8 @@ final class Analyzer {
     var known = overriders.get(method);
     if (known == null) {
       known = OverridingMethodsSearch.search(method, GlobalSearchScope.projectScope(project), true)
-          .findAll().stream().filter(m -> m.getBody() != null).toList();
+          .findAll().stream()
+          .filter(m -> m.getBody() != null && (includeTests || !isTest(m))).toList();
       overriders.put(method, known);
     }
     return known;
@@ -346,19 +627,26 @@ final class Analyzer {
         && ProjectFileIndex.getInstance(project).isInSourceContent(file);
   }
 
-  private boolean isHidden(PsiMethod method) {
-    if (excluded.test(nameOf(method.getContainingClass()) + "." + method.getName())) return true;
-    if (!isAbstract(method)) return isTrivial(method);
+  private boolean isTest(PsiMethod method) {
+    var file = PsiUtilCore.getVirtualFile(method);
+    return file != null && ProjectFileIndex.getInstance(project).isInTestSourceContent(file);
+  }
+
+  private boolean isHidden(PsiParameterListOwner element) {
+    if (excluded.test(nameOf(ownerOf(element)) + "." + nameOf(element).replace("new ", ""))) return true;
+    if (!(element instanceof PsiMethod method) || !isAbstract(method)) return isTrivial(element);
     var candidates = implementations(method);
     return !candidates.isEmpty() && candidates.stream().allMatch(Analyzer::isTrivial);
   }
 
   /** A body of at most one statement that calls nothing: getters, setters, constants, no-ops. */
-  private static boolean isTrivial(PsiMethod method) {
-    long statements = Arrays.stream(method.getBody().getStatements())
+  private static boolean isTrivial(PsiParameterListOwner element) {
+    var body = element.getBody();
+    if (body == null) return true;
+    long statements = !(body instanceof PsiCodeBlock block) ? 1 : Arrays.stream(block.getStatements())
         .filter(s -> !(s instanceof PsiExpressionStatement e && isSuperCall(e.getExpression())))
         .count();
-    return statements <= 1 && PsiTreeUtil.findChildrenOfAnyType(method.getBody(),
+    return statements <= 1 && PsiTreeUtil.findChildrenOfAnyType(body, false,
         PsiMethodCallExpression.class, PsiNewExpression.class, PsiMethodReferenceExpression.class)
         .stream().allMatch(Analyzer::isSuperCall);
   }
@@ -366,6 +654,19 @@ final class Analyzer {
   private static boolean isSuperCall(PsiElement element) {
     return element instanceof PsiMethodCallExpression call
         && call.getMethodExpression().textMatches("super");
+  }
+
+  private static PsiClass ownerOf(PsiParameterListOwner element) {
+    return (element instanceof PsiMethod method) ? method.getContainingClass()
+        : PsiTreeUtil.getParentOfType(element, PsiClass.class);
+  }
+
+  private static String nameOf(PsiParameterListOwner element) {
+    if (element instanceof PsiMethod method) {
+      return (method.isConstructor() ? "new " : "") + method.getName();
+    }
+    var parent = PsiTreeUtil.getParentOfType(element, PsiMethod.class, PsiField.class);
+    return "lambda in " + ((parent instanceof PsiNamedElement named) ? named.getName() : "initializer");
   }
 
   static String nameOf(PsiClass type) {
@@ -376,8 +677,12 @@ final class Analyzer {
   }
 
   private static String shorten(PsiElement element) {
+    return shorten(element, MAX_LABEL);
+  }
+
+  private static String shorten(PsiElement element, int length) {
     if (element == null) return "?";
     var line = element.getText().replaceAll("\\s+", " ").strip();
-    return line.length() <= MAX_LABEL ? line : line.substring(0, MAX_LABEL) + "…";
+    return line.length() <= length ? line : line.substring(0, length) + "…";
   }
 }
