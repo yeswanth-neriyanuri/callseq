@@ -62,6 +62,7 @@ public final class TestStarter implements ApplicationStarter {
     if (app) {
       testSpringApp();
       testLanes();
+      testZoom();
       return;
     }
     testSample();
@@ -262,6 +263,7 @@ public final class TestStarter implements ApplicationStarter {
         Locks.free()
         """;
     check("locks and tasks", expected, text(panel).split("\n", 2)[1]);
+    checkBands(panel);
     picture(panel, "locks.png");
     edt(() -> {
       com.intellij.ui.JBColor.setDark(true);
@@ -403,8 +405,12 @@ public final class TestStarter implements ApplicationStarter {
         + "BoundedLocalCache.maintenance() - {evictionLock}\n"
         + "BoundedLocalCache.evictEntries() [target] {evictionLock}\n");
     hasNot(panel, "\nBoundedLocalCache.expireEntries() [has callers");
+    checkBands(panel);
+    darkPicture(panel, "caffeine-paths-dark.png");
     java.nio.file.Files.writeString(output.resolve("caffeine-paths.txt"), text(panel));
     picture(panel, "caffeine-paths.png");
+    checkBands(show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "evictEntry",
+        "callseq.ShowCallers"));
     var access = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "onAccess",
         "callseq.ShowCallers");
     has(access, "BoundedLocalCache.drainReadBuffer()");
@@ -524,6 +530,157 @@ public final class TestStarter implements ApplicationStarter {
     laneMenu(panel, "Gateway", "Move Right");
     check("moved right", "Gateway", lifelines(panel).get(lifelines(panel).size() - 1));
     picture(panel, "moved.png");
+  }
+
+  private void testZoom() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    var scroll = field(panel, JScrollPane.class);
+    edt(() -> { panel.setSize(900, 500); layout(panel); layout(panel); return null; });
+    var full = edt(() -> view(panel).getPreferredSize());
+    var target = find(view(panel), "Audit.record()");
+
+    zoomBy(panel, "zoom", 0.5);
+    check("half the size", new Dimension((full.width + 1) / 2, (full.height + 1) / 2),
+        edt(() -> view(panel).getPreferredSize()));
+    var half = new Point(target.x / 2 + 1, target.y / 2 + 1);
+    check("a call is found where it is drawn", "Audit.record", edt(() -> view(panel)
+        .getToolTipText(new MouseEvent(view(panel), MouseEvent.MOUSE_MOVED, 0, 0, half.x, half.y, 0,
+            false)).split(",")[0]));
+    check("the header is as wide", (full.width + 1) / 2,
+        edt(() -> scroll.getColumnHeader().getView().getPreferredSize().width));
+    drag(panel, "Gateway", "OrderController", -5);
+    check("names can be dragged when zoomed", "Gateway", lifelines(panel).get(1));
+    check("the zoom outlasts drawing again", (full.height + 1) / 2,
+        edt(() -> view(panel).getPreferredSize().height));
+    press(panel, "Reset Columns");
+    press(panel, "50%");
+    check("back to the usual size", full, edt(() -> view(panel).getPreferredSize()));
+
+    // What is under the mouse stays there
+    edt(() -> { scroll.getViewport().setViewPosition(new Point(400, 300)); return null; });
+    edt(() -> {
+      var at = SwingUtilities.convertPoint(view(panel), new Point(700, 450), scroll);
+      int command = com.intellij.openapi.util.SystemInfo.isMac ? InputEvent.META_DOWN_MASK
+          : InputEvent.CTRL_DOWN_MASK;
+      scroll.dispatchEvent(new MouseWheelEvent(scroll, MouseEvent.MOUSE_WHEEL, 0, command, at.x,
+          at.y, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, -1));
+      return null;
+    });
+    check("scrolling with the key held zooms around the mouse", new Point(540, 390),
+        edt(() -> scroll.getViewport().getViewPosition()));
+    press(panel, "120%");
+
+    menuItem(panel, "fitMenu", "Fit Width");
+    check("the width fits", true, edt(() -> view(panel).getPreferredSize().width
+        <= scroll.getViewport().getWidth()));
+    var map = edt(() -> Arrays.stream(panel.getComponents())
+        .filter(c -> c.getClass().getSimpleName().equals("Minimap")).findFirst().orElseThrow());
+    check("the map is there for a tall diagram", true, map.isVisible());
+    press(panel, edt(() -> zoomLabel(panel)));
+    edt(() -> { layout(panel); return null; });
+    edt(() -> {
+      map.dispatchEvent(new MouseEvent(map, MouseEvent.MOUSE_PRESSED, 0,
+          InputEvent.BUTTON1_DOWN_MASK, map.getWidth() - 1, map.getHeight() - 1, 1, false,
+          MouseEvent.BUTTON1));
+      return null;
+    });
+    check("the map moves the view to its far corner", true, edt(() -> {
+      var shown = scroll.getViewport().getViewRect();
+      return shown.x + shown.width == full.width && shown.y > 0;
+    }));
+    typeInFind(panel, "record");
+    edt(() -> {
+      layout(panel);
+      var image = new BufferedImage(900, 500, BufferedImage.TYPE_INT_RGB);
+      panel.paint(image.createGraphics());
+      return ImageIO.write(image, "png", new File(output.toFile(), "minimap.png"));
+    });
+
+    menuItem(panel, "fitMenu", "Fit Whole Diagram");
+    edt(() -> { layout(panel); return null; });
+    check("everything fits", true, edt(() -> {
+      var size = view(panel).getPreferredSize();
+      var shown = scroll.getViewport().getSize();
+      return size.width <= shown.width && size.height <= shown.height;
+    }));
+    check("so there is no map", false, map.isVisible());
+    edt(() -> {
+      layout(panel);
+      var image = new BufferedImage(900, 500, BufferedImage.TYPE_INT_RGB);
+      panel.paint(image.createGraphics());
+      return ImageIO.write(image, "png", new File(output.toFile(), "fit.png"));
+    });
+    export(panel, "zoomed");
+    long deadline = System.nanoTime() + 20_000_000_000L;
+    var file = output.resolve("export-zoomed.png");
+    while (System.nanoTime() < deadline && !isComplete(file)) Thread.sleep(200);
+    check("a picture is saved at full size", true, ImageIO.read(file.toFile()).getWidth() >= full.width);
+  }
+
+  private static String zoomLabel(JComponent panel) {
+    return Arrays.stream(findBox(panel).getParent().getComponents())
+        .filter(JButton.class::isInstance).map(c -> ((JButton) c).getText())
+        .filter(t -> t.endsWith("%")).findFirst().orElseThrow();
+  }
+
+  private static void zoomBy(JComponent panel, String method, double level) throws Exception {
+    edt(() -> {
+      var zoom = panel.getClass().getDeclaredMethod(method, double.class);
+      zoom.setAccessible(true);
+      return zoom.invoke(panel, level);
+    });
+  }
+
+  private static void menuItem(JComponent panel, String menu, String item) throws Exception {
+    edt(() -> {
+      var build = panel.getClass().getDeclaredMethod(menu);
+      build.setAccessible(true);
+      for (var child : ((Container) build.invoke(panel)).getComponents()) {
+        if (child instanceof JMenuItem found && found.getText().equals(item)) {
+          found.doClick(0);
+          return null;
+        }
+      }
+      throw new AssertionError("No menu item " + item);
+    });
+  }
+
+  /** Shading must not stop between two rows that are under the same lock. */
+  private void checkBands(JComponent panel) throws Exception {
+    int gaps = edt(() -> {
+      var field = view(panel).getClass().getDeclaredField("bands");
+      field.setAccessible(true);
+      int count = 0;
+      Object last = null;
+      for (var band : (List<?>) field.get(view(panel))) {
+        if (last != null && (Integer) call(last, "bottom") < (Integer) call(band, "top")
+            && ((List<?>) call(last, "locks")).stream().anyMatch(((List<?>) call(band, "locks"))::contains)) {
+          count++;
+        }
+        last = band;
+      }
+      return count;
+    });
+    check("gaps in the shading of a lock", 0, gaps);
+  }
+
+  private void darkPicture(JComponent panel, String name) throws Exception {
+    edt(() -> {
+      com.intellij.ui.JBColor.setDark(true);
+      var before = view(panel).getBackground();
+      view(panel).setBackground(new Color(0x1E1F22));
+      UIManager.put("Label.foreground", new Color(0xDFE1E5));
+      var image = new BufferedImage(1400, 1100, BufferedImage.TYPE_INT_RGB);
+      var g = image.createGraphics();
+      g.setClip(0, 0, 1400, 1100);
+      view(panel).setSize(view(panel).getPreferredSize());
+      view(panel).paint(g);
+      ImageIO.write(image, "png", new File(output.toFile(), name));
+      com.intellij.ui.JBColor.setDark(false);
+      view(panel).setBackground(before);
+      UIManager.put("Label.foreground", null);
+      return null;
+    });
   }
 
   private static List<?> lifelines(JComponent panel) throws Exception {
@@ -735,7 +892,7 @@ public final class TestStarter implements ApplicationStarter {
       for (int x = 0; x < view.getPreferredSize().width; x += 4) {
         var tip = view.getToolTipText(new MouseEvent(view, MouseEvent.MOUSE_MOVED, 0, 0, x, y, 0,
             false));
-        if (tip != null && call.equals(tip.replace(" (as a task)", "") + "()")) return new Point(x, y);
+        if (tip != null && call.equals(tip.split(",")[0].replace(" (as a task)", "") + "()")) return new Point(x, y);
       }
     }
     throw new AssertionError("Not on the diagram: " + call);

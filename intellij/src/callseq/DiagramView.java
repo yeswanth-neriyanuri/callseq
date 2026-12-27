@@ -20,7 +20,7 @@ import javax.swing.*;
 
 /** Paints a diagram. The layout is computed once, so painting only visits the visible rows. */
 final class DiagramView extends JComponent {
-  private static final Color LINE = JBColor.namedColor("Component.borderColor", JBColor.GRAY);
+  private static final Color LINE = new JBColor(new Color(0x8C919C), new Color(0x7A7F88));
   private static final Color ARROW = new JBColor(new Color(0x3574F0), new Color(0x6B9BFA));
   private static final Color HOVER = new JBColor(new Color(0xE7EFFD), new Color(0x2E436E));
   private static final Color MATCH = new JBColor(new Color(0xFFF2A8), new Color(0x5E5320));
@@ -75,6 +75,7 @@ final class DiagramView extends JComponent {
   private final List<Box> boxes = new ArrayList<>();
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
+  private double zoom = 1;
   private int width;
   private int y;
   private Arrow hovered;
@@ -182,6 +183,13 @@ final class DiagramView extends JComponent {
     if (last != null && last.locks().equals(locks)) {
       bands.set(bands.size() - 1, new Band(last.top(), bottom, locks));
     } else {
+      if (last != null) {
+        // The space between, such as the title of a box, is under the locks that are held on
+        var common = last.locks().stream().filter(locks::contains).toList();
+        if (last.bottom() < row.y && !common.isEmpty()) {
+          bands.add(new Band(last.bottom(), row.y, common));
+        }
+      }
       bands.add(new Band(row.y, bottom, locks));
     }
   }
@@ -240,7 +248,7 @@ final class DiagramView extends JComponent {
     if (arrow == null || arrow.call().fold() == Fold.NONE) return null;
     var bounds = buttonBounds(arrow);
     bounds.grow(pad / 4, pad / 4);
-    return bounds.contains(point) ? arrow.call() : null;
+    return bounds.contains(unzoomed(point)) ? arrow.call() : null;
   }
 
   private Rectangle layoutCall(Call call, int nesting) {
@@ -306,8 +314,25 @@ final class DiagramView extends JComponent {
     return (arrow == null) ? null : arrow.call();
   }
 
+  double zoom() {
+    return zoom;
+  }
+
+  /** Sets how large to draw, where 1 is the usual size. The layout stays as it is. */
+  void setZoom(double zoom) {
+    this.zoom = zoom;
+    revalidate();
+    repaint();
+  }
+
+  /** The place in the layout of a point on the screen. */
+  private Point unzoomed(Point point) {
+    return new Point((int) (point.x / zoom), (int) (point.y / zoom));
+  }
+
   private Arrow arrowAt(Point point) {
-    return arrows.stream().filter(a -> a.bounds().contains(point)).findFirst().orElse(null);
+    var place = unzoomed(point);
+    return arrows.stream().filter(a -> a.bounds().contains(place)).findFirst().orElse(null);
   }
 
   /**
@@ -347,7 +372,8 @@ final class DiagramView extends JComponent {
     if (current == null) return;
     var bounds = new Rectangle(current.bounds());
     bounds.grow(4 * pad, 2 * row);
-    scrollRectToVisible(bounds);
+    scrollRectToVisible(new Rectangle((int) (bounds.x * zoom), (int) (bounds.y * zoom),
+        (int) (bounds.width * zoom), (int) (bounds.height * zoom)));
   }
 
   /** The path of the current match, or null. */
@@ -386,12 +412,50 @@ final class DiagramView extends JComponent {
   }
 
   @Override public Dimension getPreferredSize() {
+    return new Dimension((int) Math.ceil(size.width * zoom), (int) Math.ceil(size.height * zoom));
+  }
+
+  /** The size at a zoom of 1. */
+  Dimension layoutSize() {
     return size;
+  }
+
+  /** Paints the shape of the diagram, without text, at a scale for each direction. */
+  void paintOverview(Graphics2D g, double scaleX, double scaleY) {
+    int right = (int) (size.width * scaleX);
+    for (var band : bands) {
+      if (band.locks().isEmpty()) continue;
+      int top = (int) (band.top() * scaleY);
+      g.setColor(tint(band.locks()));
+      g.fillRect(0, top, right, Math.max(1, (int) (band.bottom() * scaleY) - top));
+    }
+    g.setColor(ColorUtil.mix(getBackground(), LINE, 0.4));
+    for (int x : columns) {
+      g.drawLine((int) (x * scaleX), 0, (int) (x * scaleX), (int) (size.height * scaleY));
+    }
+    for (var arrow : arrows) {
+      int at = (int) (arrow.y() * scaleY);
+      int from = (int) (arrow.x1() * scaleX);
+      int to = (int) (arrow.x2() * scaleX);
+      g.setColor(threadColor(arrow.call().context()));
+      g.drawLine(from, at, (from == to) ? to + 2 : to, at);
+    }
+    // Over everything else, as they are what one looks for
+    for (var match : matches) {
+      if (match != current) paintMark(g, match, scaleY, right);
+    }
+    if (current != null) paintMark(g, current, scaleY, right);
+  }
+
+  private void paintMark(Graphics2D g, Arrow match, double scaleY, int right) {
+    g.setColor(match == current ? CURRENT : ColorUtil.mix(MATCH, CURRENT, 0.4));
+    g.fillRect(0, (int) (match.y() * scaleY) - 1, right, match == current ? 4 : 2);
   }
 
   @Override protected void paintComponent(Graphics graphics) {
     var g = (Graphics2D) graphics.create();
     GraphicsUtil.setupAAPainting(g);
+    g.scale(zoom, zoom);
     var clip = g.getClipBounds();
     if (clip == null) clip = new Rectangle(size);
     g.setColor(getBackground());
@@ -556,7 +620,7 @@ final class DiagramView extends JComponent {
       }
 
       @Override public Dimension getPreferredSize() {
-        return new Dimension(size.width, metrics.getHeight() + 3 * pad);
+        return new Dimension(DiagramView.this.getPreferredSize().width, (int) Math.ceil(headerHeight() * zoom));
       }
 
       @Override protected void paintComponent(Graphics graphics) {
@@ -564,6 +628,7 @@ final class DiagramView extends JComponent {
         GraphicsUtil.setupAAPainting(g);
         g.setColor(DiagramView.this.getBackground());
         g.fillRect(0, 0, getWidth(), getHeight());
+        g.scale(zoom, zoom);
         g.setFont(DiagramView.this.getFont());
         for (int i = 0; i < columns.length; i++) {
           var name = diagram.lifelines().get(i);
@@ -574,7 +639,7 @@ final class DiagramView extends JComponent {
           g.fill(box);
           g.setColor(LINE);
           g.draw(box);
-          g.drawLine(columns[i], box.y + box.height, columns[i], getHeight());
+          g.drawLine(columns[i], box.y + box.height, columns[i], headerHeight());
           g.setColor(UIUtil.getLabelForeground());
           g.drawString(name, columns[i] - text / 2, box.y + pad / 2 + metrics.getAscent());
         }
@@ -583,7 +648,7 @@ final class DiagramView extends JComponent {
               + metrics.stringWidth(lastName()) / 2 + 2 * pad
               : (columns[drag.target - 1] + columns[drag.target]) / 2;
           g.setColor(ARROW);
-          g.fillRect(x - 1, 0, JBUI.scale(3), getHeight());
+          g.fillRect(x - 1, 0, JBUI.scale(3), headerHeight());
         }
         g.dispose();
       }
@@ -613,7 +678,7 @@ final class DiagramView extends JComponent {
         if (drag.lane == 0 || (!drag.moving && Math.abs(e.getX() - drag.start) < pad)) return;
         drag.moving = true;
         drag.target = 1;
-        while (drag.target < columns.length && columns[drag.target] < e.getX()) drag.target++;
+        while (drag.target < columns.length && columns[drag.target] * zoom < e.getX()) drag.target++;
         // The header follows the diagram when that scrolls
         scrollRectToVisible(new Rectangle(e.getX() - 2 * pad, getVisibleRect().y, 4 * pad, 1));
         header.repaint();
@@ -641,6 +706,10 @@ final class DiagramView extends JComponent {
     return header;
   }
 
+  private int headerHeight() {
+    return metrics.getHeight() + 3 * pad;
+  }
+
   /** The class name being dragged, and the lifeline that it would be put before. */
   private static final class HeaderDrag {
     int lane;
@@ -654,6 +723,16 @@ final class DiagramView extends JComponent {
    * fits in memory. Returns null if that would be too small to read.
    */
   BufferedImage image(String title) {
+    double shown = zoom;
+    zoom = 1;
+    try {
+      return paintImage(title);
+    } finally {
+      zoom = shown;
+    }
+  }
+
+  private BufferedImage paintImage(String title) {
     var header = header(null);
     header.setSize(header.getPreferredSize());
     int line = metrics.getHeight() + pad;
@@ -697,7 +776,8 @@ final class DiagramView extends JComponent {
   }
 
   /** The lifeline whose name is at an x position in the header, or -1. The first is the caller. */
-  private int laneAt(int x) {
+  private int laneAt(int position) {
+    int x = (int) (position / zoom);
     for (int i = 0; i < columns.length; i++) {
       int half = metrics.stringWidth(diagram.lifelines().get(i)) / 2 + pad;
       if (Math.abs(x - columns[i]) <= half) return i;

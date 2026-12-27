@@ -5,7 +5,9 @@ import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.CustomShortcutSet;
 import com.intellij.openapi.actionSystem.IdeActions;
+import com.intellij.openapi.actionSystem.KeyboardShortcut;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.fileChooser.FileChooserFactory;
@@ -14,6 +16,7 @@ import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.JBPopupMenu;
+import com.intellij.openapi.util.SystemInfo;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.psi.*;
 import com.intellij.ui.DocumentAdapter;
@@ -45,7 +48,11 @@ final class DiagramPanel extends JPanel implements Disposable {
   private static final String CONTEXTS_KEY = "callseq.contexts";
   private static final int DEFAULT_DEPTH = 4;
   private static final int DEFAULT_LEVELS = 3;
+  private static final String MINIMAP_KEY = "callseq.minimap";
   private static final int MAX_LEGEND = 8;
+  private static final double MIN_ZOOM = 0.05;
+  private static final double MAX_ZOOM = 3;
+  private static final double ZOOM_STEP = 1.2;
 
   private final Project project;
   private final SmartPsiElementPointer<PsiMethod> start;
@@ -60,7 +67,21 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JBLabel status = new JBLabel();
   private final JBCheckBox contexts = new JBCheckBox("Locks and threads");
   private final JPanel legend = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
-  private final JBScrollPane scroll = new JBScrollPane();
+  private final JBScrollPane scroll = new JBScrollPane() {
+    @Override protected void processMouseWheelEvent(MouseWheelEvent e) {
+      if (view != null && (SystemInfo.isMac ? e.isMetaDown() : e.isControlDown())) {
+        zoom(zoom * Math.pow(ZOOM_STEP, -e.getPreciseWheelRotation()),
+            SwingUtilities.convertPoint(this, e.getPoint(), view));
+        e.consume();
+      } else {
+        super.processMouseWheelEvent(e);
+      }
+    }
+  };
+  private final Minimap minimap = new Minimap(scroll);
+  private final JBCheckBox showMinimap = new JBCheckBox("Minimap");
+  private final JButton zoomLevel = new JButton("100%");
+  private double zoom = 1;
   private final Lanes lanes = new Lanes();
   private final JButton reset = new JButton("Reset Columns");
   private DiagramView view;
@@ -107,6 +128,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     reset.addActionListener(e -> arrange(lanes::reset));
     reset.setVisible(false);
     controls.add(reset);
+    addZoom(controls);
     controls.add(new JBLabel("Find:"));
     controls.add(find);
     controls.add(new InplaceButton("Previous match (Shift+Enter)",
@@ -120,7 +142,111 @@ final class DiagramPanel extends JPanel implements Disposable {
     top.add(legend, BorderLayout.SOUTH);
     add(top, BorderLayout.NORTH);
     add(scroll, BorderLayout.CENTER);
+    add(minimap, BorderLayout.EAST);
+    addComponentListener(new ComponentAdapter() {
+      @Override public void componentResized(ComponentEvent e) {
+        updateMinimap();
+      }
+    });
     scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
+  }
+
+  private void addZoom(JPanel controls) {
+    controls.add(new InplaceButton("Zoom out", AllIcons.General.ZoomOut, e -> zoom(zoom / ZOOM_STEP)));
+    zoomLevel.setToolTipText("Back to 100%. Pinch, or scroll with "
+        + (SystemInfo.isMac ? "Command" : "Ctrl") + " held, to zoom where the mouse is");
+    zoomLevel.addActionListener(e -> zoom(1));
+    controls.add(zoomLevel);
+    controls.add(new InplaceButton("Zoom in", AllIcons.General.ZoomIn, e -> zoom(zoom * ZOOM_STEP)));
+    var fit = new JButton("Fit");
+    fit.addActionListener(e -> {
+      if (view != null) fitMenu().show(fit, 0, fit.getHeight());
+    });
+    controls.add(fit);
+    showMinimap.setSelected(PropertiesComponent.getInstance(project).getBoolean(MINIMAP_KEY, true));
+    showMinimap.setToolTipText("Show the whole diagram at the side when it is larger than the window");
+    showMinimap.addActionListener(e -> {
+      PropertiesComponent.getInstance(project).setValue(MINIMAP_KEY, showMinimap.isSelected(), true);
+      updateMinimap();
+    });
+    controls.add(showMinimap);
+
+    int command = SystemInfo.isMac ? InputEvent.META_DOWN_MASK : InputEvent.CTRL_DOWN_MASK;
+    keys(() -> zoom(zoom * ZOOM_STEP), KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, command),
+        KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, command | InputEvent.SHIFT_DOWN_MASK),
+        KeyStroke.getKeyStroke(KeyEvent.VK_ADD, command));
+    keys(() -> zoom(zoom / ZOOM_STEP), KeyStroke.getKeyStroke(KeyEvent.VK_MINUS, command),
+        KeyStroke.getKeyStroke(KeyEvent.VK_SUBTRACT, command));
+  }
+
+  private void keys(Runnable action, KeyStroke... strokes) {
+    var shortcuts = Arrays.stream(strokes).map(s -> new KeyboardShortcut(s, null))
+        .toArray(KeyboardShortcut[]::new);
+    DumbAwareAction.create(e -> action.run())
+        .registerCustomShortcutSet(new CustomShortcutSet(shortcuts), this, this);
+  }
+
+  private JPopupMenu fitMenu() {
+    var menu = new JBPopupMenu();
+    item(menu, "Fit Width", () -> fit(false));
+    item(menu, "Fit Whole Diagram", () -> fit(true));
+    return menu;
+  }
+
+  /** Shrinks the diagram until its width, or all of it, is in view. Does not enlarge it. */
+  private void fit(boolean whole) {
+    if (view == null) return;
+    var size = view.layoutSize();
+    var shown = scroll.getViewport().getExtentSize();
+    // The class names shrink along, so the height that they leave grows
+    double all = shown.height + scroll.getColumnHeader().getHeight();
+    double height = size.height + scroll.getColumnHeader().getView().getPreferredSize().height / zoom;
+    double level = Math.min(1, (double) shown.width / size.width);
+    // A little less, or rounding up by a pixel brings out the scroll bars
+    zoom(0.99 * (whole ? Math.min(level, all / height) : level));
+    scroll.getViewport().setViewPosition(new Point(0, whole ? 0 : scroll.getViewport().getViewPosition().y));
+  }
+
+  /** Zooms while keeping the middle of the view in place. */
+  private void zoom(double level) {
+    if (view == null) return;
+    var shown = scroll.getViewport().getViewRect();
+    zoom(level, new Point((int) shown.getCenterX(), (int) shown.getCenterY()));
+  }
+
+  /** Zooms while keeping a point of the diagram in place, and returns where that is afterwards. */
+  private Point zoom(double level, Point at) {
+    double next = Math.clamp(level, MIN_ZOOM, MAX_ZOOM);
+    // Steps should come back to the usual size, not just near it
+    if (Math.abs(next - 1) < 0.01) next = 1;
+    double ratio = next / view.zoom();
+    var viewport = scroll.getViewport();
+    var position = viewport.getViewPosition();
+    var moved = new Point((int) Math.round(at.x * ratio), (int) Math.round(at.y * ratio));
+    zoom = next;
+    view.setZoom(next);
+    zoomLevel.setText(Math.round(next * 100) + "%");
+    scroll.getColumnHeader().getView().revalidate();
+    scroll.validate();
+    var shown = viewport.getExtentSize();
+    var size = view.getPreferredSize();
+    viewport.setViewPosition(new Point(
+        Math.clamp(position.x + moved.x - at.x, 0, Math.max(0, size.width - shown.width)),
+        Math.clamp(position.y + moved.y - at.y, 0, Math.max(0, size.height - shown.height))));
+    updateMinimap();
+    return moved;
+  }
+
+  /** Shows the map only if there is more than fits, counting the space that the map takes. */
+  private void updateMinimap() {
+    if (view == null) return;
+    var size = view.getPreferredSize();
+    int width = scroll.getWidth() + (minimap.isVisible() ? minimap.getWidth() : 0);
+    int height = scroll.getHeight() - scroll.getInsets().top - scroll.getInsets().bottom
+        - scroll.getColumnHeader().getView().getPreferredSize().height;
+    boolean larger = size.width > width || size.height > height;
+    minimap.setVisible(showMinimap.isSelected() && larger);
+    minimap.repaint();
   }
 
   private void addFind() {
@@ -164,6 +290,7 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   private void find(String path) {
     view.find(find.getText().strip(), path);
+    minimap.repaint();
     showFound();
   }
 
@@ -171,6 +298,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     if (view == null) return;
     view.step(offset);
     view.scrollToMatch();
+    minimap.repaint();
     showFound();
   }
 
@@ -230,6 +358,10 @@ final class DiagramPanel extends JPanel implements Disposable {
     reset.setVisible(lanes.isChanged());
     var match = (view == null) ? null : view.matchPath();
     view = new DiagramView(diagram, contexts.isSelected());
+    view.setZoom(zoom);
+    view.putClientProperty(Magnificator.CLIENT_PROPERTY_KEY,
+        (Magnificator) (scale, at) -> zoom(zoom * scale, at));
+    minimap.setView(view);
     showLegend();
     var mouse = new MouseAdapter() {
       @Override public void mouseMoved(MouseEvent e) {
@@ -272,6 +404,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     }));
     scroll.getViewport().setViewPosition(position);
     find(match);
+    updateMinimap();
 
     boolean fewer = diagram.lifelines().size() < source.lifelines().size()
         || diagram.calls() < source.calls();
