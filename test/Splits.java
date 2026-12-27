@@ -1,5 +1,6 @@
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -90,6 +91,54 @@ class Splits {
   void fine() {
     two.lock();
     try { first(); } finally { two.unlock(); }
+  }
+
+  void loops() {
+    patient();
+    work(1);
+    one.unlock();
+    polite();
+    work(2);
+    spin();
+    work(3);
+    two.unlock();
+    work(4);
+  }
+
+  /** Is left only from within its loop, with the lock. */
+  void patient() {
+    boolean interrupted = false;
+    try {
+      for (;;) {
+        try {
+          if (one.tryLock(1, TimeUnit.SECONDS)) return;
+          one.lock();
+          return;
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+      }
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
+  }
+
+  /** Is left from within its loop too, but without the lock. */
+  void polite() {
+    while (true) {
+      one.lock();
+      try {
+        if (map.isEmpty()) return;
+      } finally {
+        one.unlock();
+      }
+    }
+  }
+
+  void spin() {
+    while (true) {
+      if (two.tryLock()) break;
+    }
   }
 
   void work(int step) { System.out.println(); System.out.println(); }

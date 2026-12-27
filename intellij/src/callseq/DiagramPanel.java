@@ -84,7 +84,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final InplaceButton forward =
       new InplaceButton("Forward", AllIcons.Actions.Forward, e -> travel(future, past));
   private final JBLabel depthLabel = new JBLabel();
-  private final JSpinner depth = new JSpinner(new SpinnerNumberModel(1, 1, 100, 1));
+  private final JSpinner depth = new JSpinner(new SpinnerNumberModel(2, 1, 100, 1));
   private final JBTextField hide = new JBTextField(22);
   private final JBTextField find = new JBTextField(16);
   private final JBLabel found = new JBLabel();
@@ -228,7 +228,13 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private void showPage() {
+    // The method's own calls are always drawn, so a depth of 1 would be the same as 2
+    int least = page.callers ? 1 : 2;
+    page.depth = Math.max(page.depth, least);
     depth.setValue(page.depth);
+    ((SpinnerNumberModel) depth.getModel()).setMinimum(least);
+    depth.setToolTipText(page.callers ? "How many calls away to look for callers"
+        : "How many levels of methods to open, of which this method is the first");
     depthLabel.setText(page.callers ? "Levels up:" : "Depth:");
     back.setVisible(!past.isEmpty());
     compare.setVisible(!page.callers);

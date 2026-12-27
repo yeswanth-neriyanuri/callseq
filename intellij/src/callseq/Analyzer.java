@@ -340,6 +340,20 @@ final class Analyzer {
     };
   }
 
+  /** A lock that was taken or released. */
+  private record Change(HeldLock lock, boolean taken) {}
+
+  /** A break from a loop, or a return if that is null, and what is held once it has left. */
+  private static final class LoopExit {
+    final PsiLoopStatement left;
+    Context context;
+
+    LoopExit(PsiLoopStatement left, Context context) {
+      this.left = left;
+      this.context = context;
+    }
+  }
+
   private final class BodyScanner extends JavaRecursiveElementVisitor {
     final Code code;
     final int self;
@@ -357,6 +371,9 @@ final class Analyzer {
     final Set<PsiVariable> checked = new HashSet<>();
     /** The locks that were released without having been taken here. */
     final List<HeldLock> foreign = new ArrayList<>();
+    /** The returns and breaks so far, and every lock that was taken or released. */
+    List<LoopExit> exits = new ArrayList<>();
+    final List<Change> changes = new ArrayList<>();
     /** How many calls of each name are drawn so far. */
     final Map<String, Integer> named = new HashMap<>();
 
@@ -521,8 +538,10 @@ final class Analyzer {
 
     void holding(HeldLock lock, PsiElement site, Runnable action) {
       var before = context;
+      int entered = exits.size();
       take(lock, site);
       action.run();
+      exits.subList(entered, exits.size()).forEach(e -> e.context = without(e.context, lock));
       if (context.locks().contains(lock)) release(lock);
       context = before;
     }
@@ -540,17 +559,17 @@ final class Analyzer {
     /** Changes what is held as a method that was called did; shown is whether it was drawn. */
     void apply(Effect effect, boolean shown, PsiElement site) {
       for (var lock : effect.released()) {
-        if (shown) context = without(context, lock);
+        if (shown) change(lock, false);
         else release(lock);
       }
       for (var lock : effect.taken()) {
-        if (shown) context = plus(context, lock);
+        if (shown) change(lock, true);
         else take(lock, site);
       }
     }
 
     void take(Attempt attempt, PsiElement site) {
-      if (attempt.drawn()) context = plus(context, attempt.lock());
+      if (attempt.drawn()) change(attempt.lock(), true);
       else take(attempt.lock(), site);
     }
 
@@ -558,14 +577,31 @@ final class Analyzer {
       if (path != null) {
         warnings.taking(lock, context.locks(), ownerAndName(code.element()), path, site);
       }
-      context = plus(context, lock);
+      change(lock, true);
       if (!probe) out.add(new LockChange(self, lock, true, context));
     }
 
     void release(HeldLock lock) {
       if (!probe) out.add(new LockChange(self, lock, false, context));
       if (lock.isLock() && !context.locks().contains(lock)) foreign.add(lock);
-      context = without(context, lock);
+      change(lock, false);
+    }
+
+    void change(HeldLock lock, boolean taken) {
+      context = taken ? plus(context, lock) : without(context, lock);
+      changes.add(new Change(lock, taken));
+    }
+
+    /** What is held after a loop that only a break or return leaves, given the exits before it. */
+    void leaveEndless(PsiLoopStatement loop, int before) {
+      var inside = exits.subList(before, exits.size());
+      var breaks = inside.stream().filter(e -> loop.equals(e.left)).toList();
+      (breaks.isEmpty() ? inside.stream().filter(e -> e.left == null) : breaks.stream())
+          .map(e -> e.context).reduce(this::both).ifPresent(held -> context = held);
+    }
+
+    static boolean isEndless(PsiExpression condition) {
+      return condition == null || condition.getText().equals("true");
     }
 
     /** What is held after a branch or not: only the locks held either way. */
@@ -678,7 +714,10 @@ final class Analyzer {
       var before = context;
       var outerStored = stored;
       stored = new LinkedHashMap<>();
+      var outerExits = exits;
+      exits = new ArrayList<>();
       var items = capture(() -> visit(lambda.getBody()));
+      exits = outerExits;
       finishStored();
       stored = outerStored;
       context = before;
@@ -950,6 +989,7 @@ final class Analyzer {
       super.visitReturnStatement(statement);
       var value = statement.getReturnValue();
       exit(exiting + " returns" + ((value == null) ? "" : " " + shorten(value, 30)), false);
+      exits.add(new LoopExit(null, context));
     }
 
     @Override public void visitThrowStatement(PsiThrowStatement statement) {
@@ -960,7 +1000,9 @@ final class Analyzer {
     }
 
     @Override public void visitBreakStatement(PsiBreakStatement statement) {
-      if (statement.findExitedStatement() instanceof PsiLoopStatement) exit("break", true);
+      if (!(statement.findExitedStatement() instanceof PsiLoopStatement loop)) return;
+      exit("break", true);
+      exits.add(new LoopExit(loop, context));
     }
 
     @Override public void visitContinueStatement(PsiContinueStatement statement) {
@@ -1027,6 +1069,7 @@ final class Analyzer {
     @Override public void visitTryStatement(PsiTryStatement statement) {
       visit(statement.getResourceList());
       var before = context;
+      int entered = exits.size();
       visit(statement.getTryBlock());
       var end = context;
       for (var section : statement.getCatchSections()) {
@@ -1035,7 +1078,16 @@ final class Analyzer {
         if (!leaves(section.getCatchBlock())) end = both(end, context);
       }
       context = end;
+      int left = exits.size();
+      int changed = changes.size();
       visit(statement.getFinallyBlock());
+      // A return or break from the block goes through this too
+      for (var exit : exits.subList(entered, left)) {
+        for (var change : changes.subList(changed, changes.size())) {
+          exit.context = change.taken() ? plus(exit.context, change.lock())
+              : without(exit.context, change.lock());
+        }
+      }
     }
 
     /** A lock that a loop's body takes may not be held once the loop ends. */
@@ -1094,24 +1146,30 @@ final class Analyzer {
 
     @Override public void visitWhileStatement(PsiWhileStatement statement) {
       var taken = tryLocks(statement.getCondition(), false);
+      int before = exits.size();
       repeated(() -> fragment("loop", shorten(statement.getCondition()),
           () -> super.visitWhileStatement(statement)));
+      if (isEndless(statement.getCondition())) leaveEndless(statement, before);
       taken.forEach(a -> take(a, statement.getCondition()));
     }
 
     @Override public void visitDoWhileStatement(PsiDoWhileStatement statement) {
+      int before = exits.size();
       repeated(() -> fragment("loop", shorten(statement.getCondition()),
           () -> super.visitDoWhileStatement(statement)));
+      if (isEndless(statement.getCondition())) leaveEndless(statement, before);
     }
 
     @Override public void visitForStatement(PsiForStatement statement) {
       visit(statement.getInitialization());
       var condition = statement.getCondition();
+      int before = exits.size();
       repeated(() -> fragment("loop", (condition == null) ? "forever" : shorten(condition), () -> {
         visit(condition);
         visit(statement.getBody());
         visit(statement.getUpdate());
       }));
+      if (isEndless(condition)) leaveEndless(statement, before);
     }
 
     @Override public void visitForeachStatement(PsiForeachStatement statement) {

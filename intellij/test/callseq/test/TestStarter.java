@@ -403,6 +403,19 @@ public final class TestStarter implements ApplicationStarter {
     check("locks taken elsewhere", expected, text(split).split("\n", 2)[1]);
     check("no warnings of split locks", List.of(), warnings(split));
     picture(split, "split.png");
+    var loops = show("Splits", "loops");
+    java.nio.file.Files.writeString(output.resolve("loops.txt"), text(loops));
+    has(loops, "Splits.work() {one}\nunlocks one\nSplits.polite()");
+    has(loops, "\nSplits.work()\nSplits.spin()");
+    has(loops, "Splits.work() {two}\nunlocks two\nSplits.work()\n");
+    edt(() -> { field(loops, JSpinner.class).setValue(2); return null; });
+    await(loops, "Splits.patient() +");
+    has(loops, "Splits.work() {one}\nunlocks one\n");
+    check("a depth of 1 would be no different", 2,
+        edt(() -> ((SpinnerNumberModel) field(loops, JSpinner.class).getModel()).getMinimum()));
+    var write = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "afterWrite");
+    java.nio.file.Files.writeString(output.resolve("after-write.txt"), text(write));
+    has(write, "BoundedLocalCache.maintenance() - {evictionLock}\n");
     var mistakes = show("Splits", "mistakes");
     check("mistakes with locks", List.of(
         "one stays locked if something throws, as no finally block unlocks it",
