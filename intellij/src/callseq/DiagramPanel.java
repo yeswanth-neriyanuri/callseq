@@ -287,6 +287,8 @@ final class DiagramPanel extends JPanel implements Disposable {
   private enum Option {
     ARGUMENTS("Show Arguments", true),
     FIELDS("Show Reads and Writes of Fields", false),
+    LIBRARIES("Follow into Libraries with Attached Sources", false),
+    JDK("Follow into the JDK", false),
     PREVIEW("Preview the Selected Call's Code (Space)", false),
     FOLLOW_CARET("Select the Call at the Editor's Caret", false),
     OPEN_SELECTED("Open the Selected Call in the Editor", false);
@@ -320,7 +322,7 @@ final class DiagramPanel extends JPanel implements Disposable {
         .setValue("callseq.option." + option.name(), on, option.initially);
     switch (option) {
       case ARGUMENTS -> arrange(() -> {});
-      case FIELDS -> refresh();
+      case FIELDS, LIBRARIES, JDK -> refresh();
       case PREVIEW -> {
         split.setSecondComponent(on ? preview : null);
         if (view != null) showPreview();
@@ -518,6 +520,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     var start = page.start;
     boolean callers = page.callers;
     boolean fields = isOn(Option.FIELDS);
+    var follow = new Analyzer.Follow(isOn(Option.LIBRARIES), isOn(Option.JDK));
     var filter = excluded;
     var classes = java.util.List.copyOf(page.chosen);
     var toggled = Map.copyOf(page.folds);
@@ -525,7 +528,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     ReadAction.nonBlocking(() -> {
           var method = start.getElement();
           if (method == null) return Optional.<Diagram>empty();
-          var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields);
+          var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow);
           return Optional.of(callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method));
         })
         .inSmartMode(project)

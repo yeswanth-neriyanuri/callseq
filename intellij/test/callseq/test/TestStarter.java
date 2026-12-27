@@ -67,6 +67,7 @@ public final class TestStarter implements ApplicationStarter {
       testKeys();
       testHistory();
       testCaret();
+      testLibraries();
       return;
     }
     testSample();
@@ -76,6 +77,7 @@ public final class TestStarter implements ApplicationStarter {
     testFields();
     testSplits();
     testQueues();
+    testJdk();
     testPaths();
     testFind();
     testExport();
@@ -433,6 +435,37 @@ public final class TestStarter implements ApplicationStarter {
     has(drain, "RemovalTask.run()");
     has(drain, "UpdateTask.run()");
     picture(drain, "caffeine-queue.png");
+  }
+
+  private void testJdk() throws Exception {
+    var panel = show("Queues", "schedule");
+    hasNot(panel, "ConcurrentLinkedQueue");
+    var work = show("Splits", "work");
+    hasNot(work, "PrintStream");
+    menuItem(work, "optionsMenu", "Follow into the JDK");
+    await(work, "PrintStream.println()");
+    var tasks = show("Sample", "entry");
+    has(tasks, "Job.run() -");
+    menuItem(work, "optionsMenu", "Follow into the JDK");
+    awaitGone(work, "PrintStream.println()");
+  }
+
+  private void testLibraries() throws Exception {
+    var panel = show("shop.Reports", "nightly");
+    hasNot(panel, "TransactionOperations");
+    menuItem(panel, "optionsMenu", "Follow into Libraries with Attached Sources");
+    await(panel, "TransactionOperations.executeWithoutResult()");
+    java.nio.file.Files.writeString(output.resolve("libraries.txt"), text(panel));
+    edt(() -> {
+      menu(panel, "TransactionOperations.execute()", "Follow Implementation", "TransactionTemplate");
+      return null;
+    });
+    await(panel, "TransactionTemplate.execute() -");
+    has(panel, "TransactionTemplate.rollbackOnException() +");
+    edt(() -> { click(panel, "TransactionOperations.executeWithoutResult()"); return null; });
+    check("the library's source opens", "executeWithoutResult", wordAtCaret());
+    menuItem(panel, "optionsMenu", "Follow into Libraries with Attached Sources");
+    awaitGone(panel, "TransactionOperations");
   }
 
   private void testPaths() throws Exception {

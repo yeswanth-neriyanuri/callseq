@@ -14,6 +14,7 @@ import com.intellij.psi.util.*;
 import java.util.*;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -39,6 +40,9 @@ final class Analyzer {
   /** A lock that a condition tells was taken; drawn is whether an earlier one already did. */
   private record Attempt(HeldLock lock, boolean drawn) {}
 
+  /** Whose code to go into, besides the project's, if its sources are attached. */
+  record Follow(boolean libraries, boolean jdk) {}
+
   /** A body that a call can reach, with what is known of the functions passed to it. */
   private record Code(PsiParameterListOwner element, Map<PsiParameter, List<Code>> functions) {}
 
@@ -48,6 +52,7 @@ final class Analyzer {
   private final List<PsiClass> chosen;
   private final Map<String, Boolean> folds;
   private final boolean fields;
+  private final Follow follow;
 
   private final Map<PsiClass, Integer> lifelines = new LinkedHashMap<>();
   private final Map<PsiMethod, List<PsiMethod>> overriders = new HashMap<>();
@@ -73,13 +78,14 @@ final class Analyzer {
    * is whether to include the uses of fields that can change.
    */
   Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen,
-      Map<String, Boolean> folds, boolean fields) {
+      Map<String, Boolean> folds, boolean fields, Follow follow) {
+    this.follow = follow;
     this.fields = fields;
     this.project = project;
     this.maxDepth = maxDepth;
     this.excluded = excluded;
     this.folds = folds;
-    var scope = GlobalSearchScope.projectScope(project);
+    var scope = GlobalSearchScope.allScope(project);
     this.chosen = chosen.stream()
         .map(name -> JavaPsiFacade.getInstance(project).findClass(name, scope))
         .filter(Objects::nonNull).toList();
@@ -165,7 +171,7 @@ final class Analyzer {
     } else if (generated) {
       note = "by Spring Data";
     } else if (element instanceof PsiMethod method && isAbstract(method)) {
-      note = others.size() + (others.size() == 1 ? " implementation" : " implementations");
+      note = others.isEmpty() ? "abstract" : others.size() + (others.size() == 1 ? " implementation" : " implementations");
     } else if (stack.contains(element)) {
       note = "recursive";
     } else if (depth > 0 && calls >= MAX_CALLS) {
@@ -702,12 +708,12 @@ final class Analyzer {
       }
     }
 
-    void invoke(PsiElement site, PsiMethod method, PsiExpressionList list) {
+    void invoke(PsiElement site, PsiMethod called, PsiExpressionList list) {
       var arguments = (list == null) ? PsiExpression.EMPTY_ARRAY : list.getExpressions();
       for (var argument : arguments) {
         if (!(argument instanceof PsiFunctionalExpression)) visit(argument);
       }
-      if (method == null) {
+      if (called == null) {
         if (!probe) unresolved.add(shorten(site));
         for (var argument : arguments) {
           if (argument instanceof PsiFunctionalExpression) visit(argument);
@@ -715,6 +721,9 @@ final class Analyzer {
         return;
       }
 
+      boolean handsOver = IntStream.range(0, arguments.length).anyMatch(i -> isTask(called, functionType(called, i)));
+      // What a library runs elsewhere is better shown as a task than followed there
+      var method = handsOver ? called : followed(called);
       var functions = new ArrayList<List<Code>>();
       for (int i = 0; i < arguments.length; i++) {
         var sam = functionType(method, i);
@@ -1060,15 +1069,17 @@ final class Analyzer {
 
   private PsiMethod resolve(PsiMethod method) {
     if (!PsiUtil.canBeOverridden(method)) return method;
+    var declared = compiled(method);
     for (var type : chosen) {
-      var found = InheritanceUtil.isInheritorOrSelf(type, method.getContainingClass(), true)
-          ? MethodSignatureUtil.findMethodBySuperMethod(type, method, true) : null;
+      var found = InheritanceUtil.isInheritorOrSelf(type, declared.getContainingClass(), true)
+          ? MethodSignatureUtil.findMethodBySuperMethod(type, declared, true) : null;
+      if (found != null) found = followed(found);
       if (found != null && found.getBody() != null) return found;
     }
     if (isAbstract(method)) {
       var candidates = implementations(method);
       // A library interface has implementations elsewhere too, so an only one proves nothing
-      if (candidates.size() == 1 && isSource(method)) return candidates.get(0);
+      if (candidates.size() == 1 && (isSource(method) || compiled(method) != method)) return candidates.get(0);
     }
     return method;
   }
@@ -1409,12 +1420,28 @@ final class Analyzer {
     // Not computeIfAbsent, whose map must not change while the search runs
     var known = overriders.get(method);
     if (known == null) {
-      known = OverridingMethodsSearch.search(method, GlobalSearchScope.projectScope(project), true)
-          .findAll().stream()
+      var declared = compiled(method);
+      // A library's interface may be implemented by the library itself
+      var scope = declared != method ? GlobalSearchScope.allScope(project)
+          : GlobalSearchScope.projectScope(project);
+      known = OverridingMethodsSearch.search(declared, scope, true)
+          .findAll().stream().map(m -> declared != method ? followed(m) : m)
           .filter(m -> m.getBody() != null && (includeTests || !isTest(m))).toList();
       overriders.put(method, known);
     }
     return known;
+  }
+
+  /** The class file's version of an abstract method in a library's source, which searches know. */
+  private PsiMethod compiled(PsiMethod method) {
+    var file = PsiUtilCore.getVirtualFile(method);
+    if (method.getBody() != null || method instanceof PsiCompiledElement || file == null
+        || !ProjectFileIndex.getInstance(project).isInLibrarySource(file)) return method;
+    var name = method.getContainingClass().getQualifiedName();
+    var type = (name == null) ? null
+        : JavaPsiFacade.getInstance(project).findClass(name, GlobalSearchScope.allScope(project));
+    var found = (type == null) ? null : type.findMethodBySignature(method, false);
+    return (found == null) ? method : found;
   }
 
   /** Whether only overriders do the work: no body, or a placeholder one that just throws. */
@@ -1427,8 +1454,22 @@ final class Analyzer {
 
   private boolean isSource(PsiMethod method) {
     var file = PsiUtilCore.getVirtualFile(method);
-    return file != null && method.getContainingClass() != null
-        && ProjectFileIndex.getInstance(project).isInSourceContent(file);
+    if (file == null || method.getContainingClass() == null) return false;
+    var index = ProjectFileIndex.getInstance(project);
+    return index.isInSourceContent(file) || (index.isInLibrarySource(file) && isFollowed(method));
+  }
+
+  private boolean isFollowed(PsiMethod method) {
+    if (leading != null) return false; // the paths are looked for in the project alone
+    return String.valueOf(method.getContainingClass().getQualifiedName())
+        .matches("(java|javax|jdk|sun|com\\.sun)\\..*") ? follow.jdk() : follow.libraries();
+  }
+
+  /** The source of a library's method, if that is to be followed and is attached. */
+  private PsiMethod followed(PsiMethod method) {
+    return method instanceof PsiCompiledElement && method.getContainingClass() != null
+        && isFollowed(method) && method.getNavigationElement() instanceof PsiMethod source
+        && !(source instanceof PsiCompiledElement) && source.getBody() != null ? source : method;
   }
 
   private boolean isTest(PsiMethod method) {

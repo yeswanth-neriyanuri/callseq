@@ -30,7 +30,7 @@ drive() {
 <module type="JAVA_MODULE" version="4"><component name="NewModuleRootManager">
 $3
 <orderEntry type="inheritedJdk"/><orderEntry type="sourceFolder" forTests="false"/>
-<orderEntry type="module-library"><library><CLASSES>$4</CLASSES><JAVADOC/><SOURCES/></library></orderEntry>
+<orderEntry type="module-library"><library><CLASSES>$4</CLASSES><JAVADOC/><SOURCES>$5</SOURCES></library></orderEntry>
 </component></module>
 XML
   cat > "$project/.idea/modules.xml" <<'XML'
@@ -62,7 +62,8 @@ tx=$spring/spring-tx/src/main/java/org/springframework/transaction
   || { cat "$box/library.log"; exit 1; }
 
 drive "$app" app "$(root "$(pwd)/test/spring")" "<root url=\"file://$box/library\"/>
-$(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" > "$box/app.log" & pid=$!
+$(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" \
+  "<root url=\"file://$spring/spring-tx/src/main/java\"/>" > "$box/app.log" & pid=$!
 status=0
 drive "$box" sources "$(root "$(cd .. && pwd)/test") $(root "$caffeine/src/main/java")
 $(root "$caffeine/build/generated/sources/node") $(root "$caffeine/build/generated/sources/local-cache")
