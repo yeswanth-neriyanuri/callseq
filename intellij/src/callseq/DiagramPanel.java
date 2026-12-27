@@ -1,0 +1,202 @@
+package callseq;
+
+import callseq.Diagram.Call;
+import com.intellij.ide.util.PropertiesComponent;
+import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.ModalityState;
+import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.project.Project;
+import com.intellij.openapi.ui.JBPopupMenu;
+import com.intellij.psi.*;
+import com.intellij.ui.components.*;
+import com.intellij.util.concurrency.AppExecutorUtil;
+import com.intellij.util.ui.JBUI;
+import java.awt.*;
+import java.awt.event.*;
+import java.util.*;
+import java.util.function.Predicate;
+import java.util.regex.*;
+import javax.swing.*;
+
+/** A tab with one method's diagram, and the controls for how much of it to show. */
+final class DiagramPanel extends JPanel implements Disposable {
+  private static final String HIDE_KEY = "callseq.hide";
+  private static final int DEFAULT_DEPTH = 4;
+
+  private final Project project;
+  private final SmartPsiElementPointer<PsiMethod> start;
+  private final Set<String> chosen = new LinkedHashSet<>();
+  private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
+  private final JBTextField hide = new JBTextField(30);
+  private final JBLabel status = new JBLabel();
+  private final JBScrollPane scroll = new JBScrollPane();
+  private DiagramView view;
+
+  DiagramPanel(Project project, PsiMethod method) {
+    super(new BorderLayout());
+    this.project = project;
+    this.start = SmartPointerManager.createPointer(method);
+
+    hide.setText(PropertiesComponent.getInstance(project).getValue(HIDE_KEY, ""));
+    hide.getEmptyText().setText("Regex on Class.method, e.g. ^Node\\.|\\.log");
+    hide.addActionListener(e -> hideChanged());
+    depth.addChangeListener(e -> refresh());
+    var refresh = new JButton("Refresh");
+    refresh.addActionListener(e -> hideChanged());
+
+    var controls = new JPanel(new FlowLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4)));
+    controls.add(new JBLabel("Depth:"));
+    controls.add(depth);
+    controls.add(new JBLabel("Hide:"));
+    controls.add(hide);
+    controls.add(refresh);
+    controls.add(status);
+    add(controls, BorderLayout.NORTH);
+    add(scroll, BorderLayout.CENTER);
+    scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
+  }
+
+  private void hideChanged() {
+    PropertiesComponent.getInstance(project).setValue(HIDE_KEY, hide.getText().strip(), "");
+    refresh();
+  }
+
+  void refresh() {
+    Predicate<String> excluded = name -> false;
+    var text = hide.getText().strip();
+    if (!text.isEmpty()) {
+      try {
+        excluded = Pattern.compile(text).asPredicate();
+      } catch (PatternSyntaxException e) {
+        status.setText("Hide is not a valid regular expression: " + e.getDescription());
+        return;
+      }
+    }
+    int levels = (Integer) depth.getValue();
+    var filter = excluded;
+    var classes = java.util.List.copyOf(chosen);
+    status.setText("Reading the code…");
+    ReadAction.nonBlocking(() -> {
+          var method = start.getElement();
+          return (method == null) ? Optional.<Diagram>empty()
+              : Optional.of(new Analyzer(project, levels, filter, classes).analyze(method));
+        })
+        .inSmartMode(project)
+        .expireWith(this)
+        .coalesceBy(this)
+        .finishOnUiThread(ModalityState.any(), result -> result.ifPresentOrElse(
+            this::show, () -> status.setText("The method no longer exists.")))
+        .submit(AppExecutorUtil.getAppExecutorService());
+  }
+
+  private void show(Diagram diagram) {
+    view = new DiagramView(diagram);
+    var mouse = new MouseAdapter() {
+      @Override public void mouseMoved(MouseEvent e) {
+        view.hover(e.getPoint());
+      }
+      @Override public void mouseExited(MouseEvent e) {
+        view.hover(null);
+      }
+      @Override public void mousePressed(MouseEvent e) {
+        if (e.isPopupTrigger()) popup(e);
+      }
+      @Override public void mouseReleased(MouseEvent e) {
+        if (e.isPopupTrigger()) popup(e);
+      }
+      @Override public void mouseClicked(MouseEvent e) {
+        var call = view.callAt(e.getPoint());
+        if (call != null && SwingUtilities.isLeftMouseButton(e)) open(call.target());
+      }
+    };
+    view.addMouseListener(mouse);
+    view.addMouseMotionListener(mouse);
+    // Keep the place when a control changes
+    var position = scroll.getViewport().getViewPosition();
+    scroll.setViewportView(view);
+    scroll.setColumnHeaderView(view.header());
+    scroll.getViewport().setViewPosition(position);
+
+    var text = diagram.calls() + " calls, " + (diagram.lifelines().size() - 1) + " classes";
+    if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
+    if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the depth)";
+    status.setText(text);
+    status.setToolTipText(diagram.unresolved().isEmpty() ? null
+        : "Unresolved: " + String.join(", ", diagram.unresolved()));
+  }
+
+  private void popup(MouseEvent event) {
+    var call = view.callAt(event.getPoint());
+    if (call != null) menu(call).show(view, event.getX(), event.getY());
+  }
+
+  JPopupMenu menu(Call call) {
+    var name = call.className() + "." + call.methodName().replace("new ", "");
+    var menu = new JBPopupMenu();
+    item(menu, "Go to Method", () -> open(call.target()));
+    item(menu, "Go to Where It Is Called", () -> open(call.site()));
+    item(menu, "New Diagram from Here", () -> {
+      var method = ReadAction.computeBlocking(call.target()::getElement);
+      if (method != null) SequenceToolWindow.open(project, method);
+    });
+    menu.addSeparator();
+    item(menu, "Hide " + name, () -> addHidden("^" + name.replace(".", "\\.") + "$"));
+    item(menu, "Hide Everything in " + call.className(),
+        () -> addHidden("^" + call.className() + "\\."));
+    if (!call.implementations().isEmpty()) {
+      var submenu = new JMenu("Follow Implementation");
+      for (var implementation : call.implementations()) {
+        var entry = new JCheckBoxMenuItem(implementation.name(),
+            chosen.contains(implementation.qualifiedName()));
+        entry.addActionListener(e -> choose(call, implementation.qualifiedName()));
+        submenu.add(entry);
+      }
+      menu.addSeparator();
+      menu.add(submenu);
+    }
+    return menu;
+  }
+
+  private static void item(JPopupMenu menu, String text, Runnable action) {
+    var item = new JMenuItem(text);
+    item.addActionListener(e -> action.run());
+    menu.add(item);
+  }
+
+  /** Replaces the choice among a call's implementations, or clears it if already chosen. */
+  private void choose(Call call, String implementation) {
+    boolean clear = chosen.contains(implementation);
+    call.implementations().forEach(other -> chosen.remove(other.qualifiedName()));
+    if (!clear) chosen.add(implementation);
+    refresh();
+  }
+
+  private void addHidden(String pattern) {
+    var text = hide.getText().strip();
+    hide.setText(text.isEmpty() ? pattern : text + "|" + pattern);
+    hideChanged();
+  }
+
+  private void open(SmartPsiElementPointer<? extends PsiElement> pointer) {
+    var file = pointer.getVirtualFile();
+    var range = ReadAction.computeBlocking(() -> {
+      var element = pointer.getElement();
+      if (element instanceof PsiMethod method && method.getNameIdentifier() != null) {
+        element = method.getNameIdentifier();
+      }
+      return (element == null) ? null : element.getTextRange();
+    });
+    if (file == null || range == null) {
+      status.setText("That code no longer exists. Press Refresh.");
+      return;
+    }
+    new com.intellij.openapi.fileEditor.OpenFileDescriptor(project, file, range.getStartOffset())
+        .navigate(true);
+  }
+
+  DiagramView view() {
+    return view;
+  }
+
+  @Override public void dispose() {}
+}

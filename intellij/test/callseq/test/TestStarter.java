@@ -1,0 +1,357 @@
+package callseq.test;
+
+import com.intellij.ide.impl.ProjectUtil;
+import com.intellij.openapi.actionSystem.*;
+import com.intellij.openapi.actionSystem.ex.ActionUtil;
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext;
+import com.intellij.openapi.application.*;
+import com.intellij.openapi.fileEditor.*;
+import com.intellij.openapi.project.*;
+import com.intellij.openapi.projectRoots.*;
+import com.intellij.openapi.wm.*;
+import com.intellij.psi.*;
+import com.intellij.psi.search.GlobalSearchScope;
+import java.awt.*;
+import java.awt.event.*;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.Callable;
+import javax.imageio.ImageIO;
+import javax.swing.*;
+
+/** Drives the installed plugin the way a user does: action, controls, clicks and menus. */
+public final class TestStarter implements ApplicationStarter {
+  private Project project;
+  private Path output;
+  private int failures;
+
+  @Override public int getRequiredModality() {
+    return NOT_IN_EDT;
+  }
+
+  @Override public void main(List<String> args) {
+    try {
+      output = Path.of(args.get(2));
+      run(Path.of(args.get(1)), args.get(3));
+    } catch (Throwable t) {
+      t.printStackTrace();
+      failures++;
+    }
+    System.out.println(failures == 0 ? "ok" : failures + " FAILED");
+    System.out.flush();
+    Runtime.getRuntime().halt(failures == 0 ? 0 : 1);
+  }
+
+  private void run(Path directory, String jdkHome) throws Exception {
+    ApplicationManager.getApplication().invokeAndWait(() -> WriteAction.run(() -> {
+      var type = SdkType.findByName("JavaSDK");
+      var sdk = ProjectJdkTable.getInstance().createSdk("test-jdk", type);
+      var change = sdk.getSdkModificator();
+      change.setHomePath(jdkHome);
+      change.commitChanges();
+      type.setupSdkPaths(sdk);
+      ProjectJdkTable.getInstance().addJdk(sdk);
+    }));
+    project = ProjectUtil.openOrImport(directory);
+    DumbService.getInstance(project).waitForSmartMode();
+
+    registerToolWindow();
+    testSample();
+    testCaffeine();
+  }
+
+  /** A windowless IDE ignores declared tool windows, so the declared one is registered here. */
+  private void registerToolWindow() throws Exception {
+    var declared = ToolWindowEP.EP_NAME.getExtensionList().stream()
+        .filter(e -> "Call Sequence".equals(e.id)).findFirst().orElseThrow();
+    var factory = declared.getToolWindowFactory(declared.getPluginDescriptor());
+    edt(() -> {
+      var window = ToolWindowManager.getInstance(project).registerToolWindow(
+          RegisterToolWindowTask.closable(declared.id, com.intellij.icons.AllIcons.Hierarchy.Subtypes));
+      factory.createToolWindowContent(project, window);
+      return null;
+    });
+  }
+
+  private void testSample() throws Exception {
+    var panel = show("Sample", "entry");
+    has(panel, "alt flag && size < 3");
+    has(panel, "Circle.draw()");
+    has(panel, "Animal.speak() [2 implementations]");
+    has(panel, "loop i < 2");
+    hasNot(panel, "Circle.name()");
+    has(panel, "Job.run() async");
+    has(panel, "opt when the lambda is run");
+    has(panel, "Sample.entry() [recursive]");
+    has(panel, "Sample.helper() [shown above]");
+    has(panel, "1 unresolved");
+    hasNot(panel, "Sample.size()");
+
+    edt(() -> { menu(panel, "Animal.speak()", "Follow Implementation", "Cat"); return null; });
+    await(panel, "Cat.speak()");
+    hasNot(panel, "Animal.speak()");
+
+    edt(() -> { field(panel, JSpinner.class).setValue(2); return null; });
+    await(panel, "Sample.helper() [more, raise depth]");
+
+    edt(() -> { menu(panel, "Circle.draw()", "Hide Circle.draw"); return null; });
+    awaitGone(panel, "Circle.draw()");
+    edt(() -> {
+      var hide = field(panel, JTextField.class);
+      hide.setText("(");
+      hide.postActionEvent();
+      return null;
+    });
+    has(panel, "not a valid regular expression");
+    edt(() -> {
+      var hide = field(panel, JTextField.class);
+      hide.setText("");
+      hide.postActionEvent();
+      return null;
+    });
+    await(panel, "Circle.draw()");
+
+    edt(() -> { click(panel, "Circle.draw()"); return null; });
+    check("click opens the called method", "draw", wordAtCaret());
+    edt(() -> { menu(panel, "Circle.draw()", "Go to Where It Is Called"); return null; });
+    check("menu opens the call site", "one", wordAtCaret());
+    int tabs = tabs();
+    edt(() -> { menu(panel, "Sample.helper()", "New Diagram from Here"); return null; });
+    check("a new diagram opens a tab", tabs + 1, tabs());
+    picture(panel, "sample.png");
+  }
+
+  private void testCaffeine() throws Exception {
+    long begin = System.nanoTime();
+    var panel = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "getIfPresent");
+    System.out.printf("Caffeine depth 4: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(panel));
+    has(panel, "BoundedLocalCache.scheduleDrainBuffers()");
+    has(panel, "PerformCleanupTask.run() async");
+    has(panel, "BoundedLocalCache.maintenance()");
+    hasNot(panel, " unresolved");
+    hasNot(panel, "BoundedLocalCache.windowMaximum()");
+    edt(() -> {
+      var hide = field(panel, JTextField.class);
+      hide.setText("^(Node|InternalReference|StatsCounter|LocalCache)\\.|[tT]icker|statsCounter"
+          + "|drainStatus|refresh");
+      hide.postActionEvent();
+      return null;
+    });
+    awaitGone(panel, "Node.getValue()");
+    picture(panel, "caffeine.png");
+    begin = System.nanoTime();
+    edt(() -> { field(panel, JSpinner.class).setValue(10); return null; });
+    await(panel, "FrequencySketch.frequency()");
+    System.out.printf("Caffeine depth 10: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(panel));
+  }
+
+  /** Invokes the registered action with the caret on the method, and returns the new tab. */
+  private JComponent show(String type, String name) throws Exception {
+    var method = ReadAction.computeBlocking(() -> Arrays.stream(JavaPsiFacade.getInstance(project)
+        .findClass(type, GlobalSearchScope.projectScope(project)).findMethodsByName(name, false))
+        .filter(m -> m.getBody() != null).findFirst().orElseThrow());
+    var panel = edt(() -> {
+      var editor = FileEditorManager.getInstance(project).openTextEditor(new OpenFileDescriptor(
+          project, method.getContainingFile().getVirtualFile(), method.getBody().getTextOffset()),
+          true);
+      var context = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
+          .add(CommonDataKeys.EDITOR, editor)
+          .add(CommonDataKeys.PSI_FILE, method.getContainingFile()).build();
+      var action = ActionManager.getInstance().getAction("callseq.Show");
+      var event = AnActionEvent.createEvent(action, context, null, "test", ActionUiKind.NONE, null);
+      ReadAction.runBlocking(() -> action.update(event));
+      check("action is offered on " + name, true, event.getPresentation().isEnabledAndVisible());
+      action.actionPerformed(event);
+      return ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
+          .getContentManager().getSelectedContent().getComponent();
+    });
+    await(panel, " calls, ");
+    return panel;
+  }
+
+  private int tabs() throws Exception {
+    return edt(() -> ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
+        .getContentManager().getContentCount());
+  }
+
+  private String wordAtCaret() throws Exception {
+    return edt(() -> {
+      var editor = FileEditorManager.getInstance(project).getSelectedTextEditor();
+      var text = editor.getDocument().getText().substring(editor.getCaretModel().getOffset());
+      return text.split("\\W", 2)[0];
+    });
+  }
+
+  private static JComponent view(JComponent panel) {
+    return (JComponent) field(panel, JScrollPane.class).getViewport().getView();
+  }
+
+  private static <T> T field(Container root, Class<T> type) {
+    for (var child : root.getComponents()) {
+      if (type.isInstance(child)) return type.cast(child);
+      // Not into a scroll pane or a spinner, which have text fields of their own
+      if (child.getClass() == JPanel.class) {
+        var found = field((Container) child, type);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  private static Point find(JComponent view, String call) {
+    for (int y = 0; y < view.getPreferredSize().height; y += 4) {
+      for (int x = 0; x < view.getPreferredSize().width; x += 4) {
+        var tip = view.getToolTipText(new MouseEvent(view, MouseEvent.MOUSE_MOVED, 0, 0, x, y, 0,
+            false));
+        if (tip != null && call.equals(tip.replace(" (as a task)", "") + "()")) return new Point(x, y);
+      }
+    }
+    throw new AssertionError("Not on the diagram: " + call);
+  }
+
+  private static void click(JComponent panel, String call) {
+    var view = view(panel);
+    var point = find(view, call);
+    view.setSize(view.getPreferredSize());
+    view.dispatchEvent(new MouseEvent(view, MouseEvent.MOUSE_CLICKED, 0,
+        InputEvent.BUTTON1_DOWN_MASK, point.x, point.y, 1, false, MouseEvent.BUTTON1));
+  }
+
+  /** Builds the call's real menu and presses an item; a popup cannot be shown without a screen. */
+  private static void menu(JComponent panel, String call, String... path) throws Exception {
+    var view = view(panel);
+    var callAt = view.getClass().getDeclaredMethod("callAt", Point.class);
+    callAt.setAccessible(true);
+    var target = callAt.invoke(view, find(view, call));
+    var build = panel.getClass().getDeclaredMethod("menu", target.getClass());
+    build.setAccessible(true);
+    Container items = (Container) build.invoke(panel, target);
+    JMenuItem found = null;
+    for (var name : path) {
+      found = Arrays.stream(items.getComponents()).filter(JMenuItem.class::isInstance)
+          .map(JMenuItem.class::cast).filter(i -> name.equals(i.getText())).findFirst()
+          .orElseThrow(() -> new AssertionError("No menu item " + name));
+      if (found instanceof JMenu submenu) items = submenu.getPopupMenu();
+    }
+    found.doClick(0);
+  }
+
+  /** The status line, then every call and fragment of the diagram. */
+  private String text(JComponent panel) throws Exception {
+    return edt(() -> {
+      var lines = new StringBuilder(status(panel)).append('\n');
+      var view = view(panel);
+      if (view != null) {
+        var diagram = view.getClass().getDeclaredField("diagram");
+        diagram.setAccessible(true);
+        describe((Record) diagram.get(view), lines);
+      }
+      return lines.toString();
+    });
+  }
+
+  private static void describe(Record item, StringBuilder lines) throws Exception {
+    var values = new HashMap<String, Object>();
+    for (var component : item.getClass().getRecordComponents()) {
+      component.getAccessor().setAccessible(true);
+      values.put(component.getName(), component.getAccessor().invoke(item));
+    }
+    switch (item.getClass().getSimpleName()) {
+      case "Call" -> {
+        var note = values.get("note").toString();
+        lines.append(values.get("className")).append('.').append(values.get("methodName"))
+            .append("()").append(note.isEmpty() ? "" : " [" + note + "]")
+            .append(values.get("async").equals(true) ? " async" : "").append('\n');
+      }
+      case "Fragment" -> lines.append(values.get("kind")).append(' ');
+      case "Section" -> lines.append(values.get("label")).append('\n');
+      default -> {}
+    }
+    for (var name : List.of("items", "sections", "body")) {
+      if (values.get(name) instanceof List<?> children) {
+        for (var child : children) describe((Record) child, lines);
+      }
+    }
+  }
+
+  private static String status(JComponent panel) {
+    var labels = new StringBuilder();
+    var controls = (Container) panel.getComponent(0);
+    for (var child : controls.getComponents()) {
+      if (child instanceof JLabel label) labels.append(label.getText()).append(' ');
+    }
+    return labels.toString().replace("Depth: Hide: ", "").strip();
+  }
+
+  private void picture(JComponent panel, String name) throws Exception {
+    edt(() -> {
+      var view = view(panel);
+      var header = (JComponent) field(panel, JScrollPane.class).getColumnHeader().getView();
+      view.setSize(view.getPreferredSize());
+      header.setSize(header.getPreferredSize());
+      var image = new BufferedImage(view.getWidth(), view.getHeight() + header.getHeight(),
+          BufferedImage.TYPE_INT_RGB);
+      var g = image.createGraphics();
+      header.paint(g);
+      g.translate(0, header.getHeight());
+      view.paint(g);
+      return ImageIO.write(image, "png", new File(output.toFile(), name));
+    });
+  }
+
+  private void await(JComponent panel, String expected) throws Exception {
+    if (!poll(panel, expected, true)) fail("missing: " + expected + "\n" + text(panel));
+  }
+
+  private void awaitGone(JComponent panel, String unexpected) throws Exception {
+    if (!poll(panel, unexpected, false)) fail("still there: " + unexpected + "\n" + text(panel));
+  }
+
+  private boolean poll(JComponent panel, String text, boolean present) throws Exception {
+    long deadline = System.nanoTime() + 20_000_000_000L;
+    while (System.nanoTime() < deadline) {
+      var current = text(panel);
+      if (!current.startsWith("Reading") && current.contains(text) == present) return true;
+      Thread.sleep(50);
+    }
+    return false;
+  }
+
+  private void has(JComponent panel, String expected) throws Exception {
+    var text = text(panel);
+    if (!text.contains(expected)) fail("missing: " + expected + "\n" + text);
+  }
+
+  private void hasNot(JComponent panel, String unexpected) throws Exception {
+    var text = text(panel);
+    if (text.contains(unexpected)) fail("unexpected: " + unexpected + "\n" + text);
+  }
+
+  private void check(String what, Object expected, Object actual) {
+    if (!expected.equals(actual)) fail(what + ": expected " + expected + ", was " + actual);
+  }
+
+  private void fail(String message) {
+    failures++;
+    System.out.println("FAIL " + message);
+  }
+
+  private static <T> T edt(Callable<T> action) throws Exception {
+    var result = new Object[2];
+    ApplicationManager.getApplication().invokeAndWait(() -> {
+      try {
+        result[0] = action.call();
+      } catch (Throwable t) {
+        result[1] = t;
+      }
+    }, ModalityState.any());
+    if (result[1] instanceof Throwable t) throw new Exception(t);
+    @SuppressWarnings("unchecked") var value = (T) result[0];
+    return value;
+  }
+}

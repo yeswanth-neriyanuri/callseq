@@ -1,0 +1,11 @@
+<idea-plugin>
+  <id>callseq.test</id>
+  <name>Call Sequence Test</name>
+  <version>1</version>
+  <vendor>Yeshwanth Neriyanuri</vendor>
+  <depends>callseq</depends>
+  <depends>com.intellij.modules.java</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <appStarter id="callseq-test" implementation="callseq.test.TestStarter"/>
+  </extensions>
+</idea-plugin>

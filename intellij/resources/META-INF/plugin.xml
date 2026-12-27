@@ -1,0 +1,28 @@
+<idea-plugin>
+  <id>callseq</id>
+  <name>Call Sequence</name>
+  <version>0.1.0</version>
+  <vendor>Yeshwanth Neriyanuri</vendor>
+  <description><![CDATA[
+    Draws a sequence diagram of everything a Java method calls, to any depth.
+    Right-click a method and choose <b>Show Call Sequence</b>. Click a call to open its code.
+  ]]></description>
+  <idea-version since-build="263"/>
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.intellij.modules.java</depends>
+
+  <extensions defaultExtensionNs="com.intellij">
+    <toolWindow id="Call Sequence" anchor="bottom" icon="AllIcons.Hierarchy.Subtypes"
+        factoryClass="callseq.SequenceToolWindow"/>
+  </extensions>
+
+  <actions>
+    <action id="callseq.Show" class="callseq.ShowSequenceAction" text="Show Call Sequence"
+        description="Draw a sequence diagram of everything this method calls"
+        icon="AllIcons.Hierarchy.Subtypes">
+      <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+      <add-to-group group-id="StructureViewPopupMenu" anchor="last"/>
+    </action>
+  </actions>
+</idea-plugin>
