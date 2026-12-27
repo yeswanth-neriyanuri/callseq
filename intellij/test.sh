@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs the plugin in two throwaway, windowless IntelliJs and drives it on temporary projects. One
-# reads ../test, Caffeine's and Spring's sources, the other test/spring with Spring as a library.
+# reads ../java/test, Caffeine's and Spring's sources, the other test/spring with Spring as a library.
 # Your own IDE and its settings are not touched.
 set -e
 cd "$(dirname "$0")"
@@ -84,7 +84,7 @@ drive "$app" app "$(root "$versions") $(root "$(pwd)/test/runs") $(root "$(pwd)/
 $(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" \
   "<root url=\"file://$spring/spring-tx/src/main/java\"/>" > "$box/app.log" & pid=$!
 status=0
-drive "$box" sources "$(root "$(cd .. && pwd)/test") $(root "$caffeine/src/main/java")
+drive "$box" sources "$(root "$(cd .. && pwd)/java/test") $(root "$caffeine/src/main/java")
 $(root "$caffeine/build/generated/sources/node") $(root "$caffeine/build/generated/sources/local-cache")
 $(for name in core beans context aop expression; do root "$spring/spring-$name/src/main/java"; done)" \
   "$(library "$jspecify") $(library "$(jar 'error_prone_annotations-*.jar')")" || status=1

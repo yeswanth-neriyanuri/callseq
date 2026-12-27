@@ -2,10 +2,17 @@
   <id>callseq</id>
   <name>Call Sequence</name>
   <version>0.20.3</version>
-  <vendor>Yeshwanth Neriyanuri</vendor>
+  <vendor url="https://github.com/yeswanth-neriyanuri/callseq">Yeshwanth Neriyanuri</vendor>
   <description><![CDATA[
     Draws a sequence diagram of everything a Java or Kotlin method calls, to any depth.
-    Right-click a method and choose <b>Show Call Sequence</b>. Click a call to open its code, or + to expand it. Shows which calls are made while holding a lock or on another thread.
+    Right-click a method and choose <b>Show Call Sequence</b>. Click a call to open its code, or + to expand it. Choose <b>Show Paths to Here</b> for every way the program gets to a method.
+    <ul>
+      <li>Loops, conditions and early returns, in the order they run</li>
+      <li>Calls made while holding a lock or on another thread, with warnings for likely mistakes</li>
+      <li>Spring requests, transactions, async methods and injected beans</li>
+      <li>What changed since a commit or branch, what ran under coverage, and times from a profile</li>
+      <li>Notes, saved diagrams, and export to PNG, SVG, Mermaid and PlantUML</li>
+    </ul>
   ]]></description>
   <idea-version since-build="263"/>
   <depends>com.intellij.modules.platform</depends>

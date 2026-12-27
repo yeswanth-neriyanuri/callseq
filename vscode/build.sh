@@ -6,6 +6,7 @@ set -e
 version=$(node -p 'require("./package.json").version')
 rm -rf build && mkdir -p build/extension
 cp -R package.json extension.js calls.js readers media bin build/extension/
+cp ../LICENSE build/extension/LICENSE.txt
 rm -rf build/extension/readers/__pycache__
 cat > build/extension.vsixmanifest <<XML
 <?xml version="1.0" encoding="utf-8"?>
@@ -13,7 +14,7 @@ cat > build/extension.vsixmanifest <<XML
   <Metadata>
     <Identity Language="en-US" Id="callseq" Version="$version" Publisher="yeshwanth"/>
     <DisplayName>Call Sequence</DisplayName>
-    <Description>Draws a sequence diagram of everything a Go, Python or C function calls</Description>
+    <Description>Draws a sequence diagram of everything a Go, Python or C function calls, to any depth</Description>
   </Metadata>
   <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation>
   <Dependencies/>
@@ -28,6 +29,7 @@ cat > 'build/[Content_Types].xml' <<XML
   <Default Extension="json" ContentType="application/json"/>
   <Default Extension="js" ContentType="application/javascript"/>
   <Default Extension="py" ContentType="text/x-python"/>
+  <Default Extension="txt" ContentType="text/plain"/>
   <Default Extension="css" ContentType="text/css"/>
   <Default Extension="vsixmanifest" ContentType="text/xml"/>
   <Override PartName="/extension/bin/gocallseq" ContentType="application/octet-stream"/>
