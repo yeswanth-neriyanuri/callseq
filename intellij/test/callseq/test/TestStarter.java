@@ -74,6 +74,7 @@ public final class TestStarter implements ApplicationStarter {
     testFolding();
     testLocks();
     testFields();
+    testSplits();
     testPaths();
     testFind();
     testExport();
@@ -328,6 +329,80 @@ public final class TestStarter implements ApplicationStarter {
     has(large, "writes");
     menuItem(panel, "optionsMenu", "Show Reads and Writes of Fields");
     awaitGone(panel, "writes count");
+  }
+
+  private void testSplits() throws Exception {
+    var expected = """
+        Splits.modes()
+        locks both (read)
+        Splits.work() {both (read)}
+        unlocks both (read)
+        locks both (write)
+        Splits.work() {both (write)}
+        unlocks both (write)
+        begins optimistic read of stamped
+        Splits.work() {stamped}
+        checks optimistic read of stamped
+        opt !stamped.validate(stamp)
+        locks stamped (read)
+        Splits.work() {stamped (read)}
+        unlocks stamped (read)
+        exit write == 0L -> modes returns
+        locks stamped (write)
+        Splits.work() {stamped (write)}
+        unlocks stamped (write)
+        Splits.work()
+        """;
+    var modes = show("Splits", "modes");
+    check("lock modes", expected, text(modes).split("\n", 2)[1]);
+    check("no warnings of good code", List.of(), warnings(modes));
+    picture(modes, "modes.png");
+    expected = """
+        Splits.split()
+        Splits.acquire() -
+        locks one
+        Splits.work() {one}
+        Splits.release() - {one}
+        unlocks one
+        Splits.work()
+        Splits.tryAcquire()
+        opt tryAcquire()
+        locks one
+        Splits.work() {one}
+        Splits.release() + [shown above] {one}
+        opt locked
+        locks two
+        Splits.work() {two}
+        opt locked
+        unlocks two
+        Splits.work()
+        """;
+    var split = show("Splits", "split");
+    check("locks taken elsewhere", expected, text(split).split("\n", 2)[1]);
+    check("no warnings of split locks", List.of(), warnings(split));
+    picture(split, "split.png");
+    var mistakes = show("Splits", "mistakes");
+    check("mistakes with locks", List.of(
+        "one stays locked if something throws, as no finally block unlocks it",
+        "waits forever: takes stamped (read) while holding stamped (write), as a StampedLock is not reentrant",
+        "waits forever: takes both (write) while holding both (read)",
+        "CountDownLatch.await() may wait while holding both (read) and both (write)",
+        "map entry is changed from within a change of the same map, which may hang or throw",
+        "may deadlock: Splits.second takes one while holding two, and Splits.first the other way around"),
+        warnings(mistakes));
+    check("taking a lock again is fine", List.of(), warnings(show("Splits", "fine")));
+    menuItem(mistakes, "warningsMenu", "waits forever: takes both (write) while holding both (read)");
+    check("a warning opens its code", "both", wordAtCaret());
+    check("and selects the call", "mistakes", selected(mistakes));
+    picture(mistakes, "mistakes.png");
+  }
+
+  private static List<String> warnings(JComponent panel) throws Exception {
+    return edt(() -> {
+      var texts = new ArrayList<String>();
+      for (var warning : (List<?>) call(diagram(panel), "warnings")) texts.add((String) call(warning, "text"));
+      return texts;
+    });
   }
 
   private void testPaths() throws Exception {
@@ -1023,6 +1098,7 @@ public final class TestStarter implements ApplicationStarter {
     await(panel, "DefaultListableBeanFactory.");
     System.out.printf("Spring depth 6: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
+    java.nio.file.Files.writeString(output.resolve("spring-warnings.txt"), String.join("\n", warnings(panel)));
   }
 
   private void testCaffeine() throws Exception {
@@ -1055,6 +1131,7 @@ public final class TestStarter implements ApplicationStarter {
     has(panel, "BoundedLocalCache.hasExpired() - {evictionLock, data entry, node} task 1\n");
     System.out.printf("Caffeine depth 10: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
+    java.nio.file.Files.writeString(output.resolve("caffeine-warnings.txt"), String.join("\n", warnings(panel)));
   }
 
   /** Invokes the registered action with the caret on the method, and returns the new tab. */
@@ -1063,7 +1140,7 @@ public final class TestStarter implements ApplicationStarter {
   }
 
   private JComponent show(String type, String name, String actionId) throws Exception {
-    var method = ReadAction.computeBlocking(() -> Arrays.stream(JavaPsiFacade.getInstance(project)
+    var method = DumbService.getInstance(project).runReadActionInSmartMode(() -> Arrays.stream(JavaPsiFacade.getInstance(project)
         .findClass(type, GlobalSearchScope.projectScope(project)).findMethodsByName(name, false))
         .filter(m -> m.getBody() != null).findFirst().orElseThrow());
     var panel = edt(() -> {

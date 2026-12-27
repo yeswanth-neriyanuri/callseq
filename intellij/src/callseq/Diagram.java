@@ -8,18 +8,40 @@ import java.util.stream.Collectors;
 
 /** A sequence diagram: the classes across the top, and the calls between them in order. */
 record Diagram(List<String> lifelines, List<Item> items, int calls,
-    Set<String> unresolved, boolean truncated) {
+    Set<String> unresolved, boolean truncated, List<Warning> warnings) {
 
   sealed interface Item {}
 
+  /** Something to check, and the call that it is in. */
+  record Warning(String text, String path, SmartPsiElementPointer<PsiElement> site) {}
+
+  /** What is held; an optimistic read holds nothing, but is a stretch of code all the same. */
+  enum Mode { LOCK, READ, WRITE, STAMPED_READ, STAMPED_WRITE, OPTIMISTIC, ENTRY, TRANSACTION }
+
   /** A lock that is held, or a transaction; the key tells apart locks of the same name. */
-  record HeldLock(String key, String name, boolean isTransaction) {
-    HeldLock(String key, String name) {
-      this(key, name, false);
+  record HeldLock(String key, String name, Mode mode) {
+    boolean isTransaction() {
+      return mode == Mode.TRANSACTION;
+    }
+
+    boolean isLock() {
+      return mode != Mode.TRANSACTION && mode != Mode.OPTIMISTIC;
+    }
+
+    boolean isRead() {
+      return mode == Mode.READ || mode == Mode.STAMPED_READ;
+    }
+
+    boolean isSameLock(HeldLock other) {
+      return key.equals(other.key);
     }
 
     String description() {
-      return (isTransaction ? "in a " : "holding ") + name;
+      return switch (mode) {
+        case TRANSACTION -> "in a " + name;
+        case OPTIMISTIC -> "reading " + name + " optimistically";
+        default -> "holding " + name;
+      };
     }
   }
 
@@ -72,8 +94,11 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
   /** A lock being taken or released. */
   record LockChange(int lane, HeldLock lock, boolean taken, Context context) implements Item {
     String text() {
-      return (lock.isTransaction() ? taken ? "begins " : "ends " : taken ? "locks " : "unlocks ")
-          + lock.name();
+      return switch (lock.mode()) {
+        case TRANSACTION -> (taken ? "begins " : "ends ") + lock.name();
+        case OPTIMISTIC -> (taken ? "begins" : "checks") + " optimistic read of " + lock.name();
+        default -> (taken ? "locks " : "unlocks ") + lock.name();
+      };
     }
   }
 

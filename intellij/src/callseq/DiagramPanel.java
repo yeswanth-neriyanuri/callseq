@@ -98,6 +98,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JButton zoomLevel = new JButton("100%");
   private double zoom = 1;
   private final JButton reset = new JButton("Reset Columns");
+  private final JButton warnings = new JButton(AllIcons.General.Warning);
   private final Preview preview;
   private final OnePixelSplitter split = new OnePixelSplitter(false, "callseq.preview", 0.65f);
   private final Alarm caretMoved = new Alarm(this);
@@ -155,6 +156,8 @@ final class DiagramPanel extends JPanel implements Disposable {
     reset.addActionListener(e -> arrange(() -> page.lanes.reset()));
     reset.setVisible(false);
     controls.add(reset);
+    warnings.addActionListener(e -> warningsMenu().show(warnings, 0, warnings.getHeight()));
+    controls.add(warnings);
     addZoom(controls);
     controls.add(new JBLabel("Find:"));
     controls.add(find);
@@ -547,6 +550,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     source = analyzed;
     diagram = page.lanes.apply(source);
     reset.setVisible(page.lanes.isChanged());
+    int count = diagram.warnings().size();
+    warnings.setVisible(contexts.isSelected() && count > 0);
+    warnings.setText(count + (count == 1 ? " Lock Warning" : " Lock Warnings"));
     var match = (view == null) ? null : view.matchPath();
     boolean focused = view != null && view.isFocusOwner();
     view = new DiagramView(diagram, contexts.isSelected(), isOn(Option.ARGUMENTS));
@@ -651,6 +657,18 @@ final class DiagramPanel extends JPanel implements Disposable {
       for (var other : page.lanes.hidden()) {
         item(menu, "Show " + other, () -> arrange(() -> page.lanes.unhide(other)));
       }
+    }
+    return menu;
+  }
+
+  /** The likely mistakes with locks, each of which leads to the code that it is about. */
+  private JPopupMenu warningsMenu() {
+    var menu = new JBPopupMenu();
+    for (var warning : diagram.warnings()) {
+      item(menu, warning.text(), () -> {
+        select(warning.path(), false);
+        open(warning.site(), true);
+      });
     }
     return menu;
   }

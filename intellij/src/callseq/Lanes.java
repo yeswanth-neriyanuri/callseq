@@ -80,7 +80,8 @@ final class Lanes {
     lanes.sort(Comparator.comparingInt(lane -> names.indexOf(source.lifelines().get(lane))));
     lanes.add(0, 0);
     return new Diagram(lanes.stream().map(source.lifelines()::get).toList(),
-        renumber(items, lanes), calls, source.unresolved(), source.truncated());
+        renumber(items, lanes), calls, source.unresolved(), source.truncated(),
+        source.warnings());
   }
 
   /** Counts the calls, and collects the lifelines that are in use. */
