@@ -61,7 +61,17 @@ tx=$spring/spring-tx/src/main/java/org/springframework/transaction
   "$tx/event/TransactionalEventListener.java" "$tx/support/TransactionTemplate.java" 2>"$box/library.log" \
   || { cat "$box/library.log"; exit 1; }
 
-drive "$app" app "$(root "$(pwd)/test/spring") $(root "$(pwd)/test/kotlin")" "$(library "$(jar 'kotlin-stdlib-2*.jar')")
+# A repository of its own, with a branch that is changed further without a commit
+versions=$app/versions
+rm -rf "$versions"; mkdir -p "$versions/versions"
+git() { command git -C "$versions" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
+git init -q -b main; cp test/versions/old/*.java "$versions/versions"
+git add .; git commit -qm old; git checkout -qb feature
+rm "$versions/versions/Ledger.java"; cp test/versions/new/Shop.java test/versions/new/Desk.java "$versions/versions"
+git add -A; git commit -qm new
+rm "$versions/versions/Cheque.java"; cp test/versions/new/Archive.java "$versions/versions"
+
+drive "$app" app "$(root "$versions") $(root "$(pwd)/test/spring") $(root "$(pwd)/test/kotlin")" "$(library "$(jar 'kotlin-stdlib-2*.jar')")
 <root url=\"file://$box/library\"/>
 $(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" \
   "<root url=\"file://$spring/spring-tx/src/main/java\"/>" > "$box/app.log" & pid=$!

@@ -30,6 +30,7 @@ public final class SavedDiagrams
     public List<String> chosen = new ArrayList<>();
     public List<String> hiddenLanes = new ArrayList<>();
     public String focus = "";
+    public String compared = "";
     public List<String> order = new ArrayList<>();
     public Map<String, String> notes = new TreeMap<>();
   }
@@ -76,6 +77,7 @@ public final class SavedDiagrams
     saved.focus = Objects.requireNonNullElse(page.lanes.focus(), "");
     saved.order = new ArrayList<>(page.lanes.order());
     saved.notes = new TreeMap<>(page.notes);
+    saved.compared = Objects.requireNonNullElse(page.compared, "");
     content.diagrams.put(name, saved);
     return true;
   }
@@ -99,6 +101,7 @@ public final class SavedDiagrams
     page.chosen.addAll(saved.chosen);
     page.lanes.restore(saved.hiddenLanes, saved.focus.isEmpty() ? null : saved.focus, saved.order);
     page.notes.putAll(saved.notes);
+    page.compared = saved.compared.isEmpty() ? null : saved.compared;
     return page;
   }
 

@@ -41,13 +41,19 @@ final class Mermaid {
           for (int i = 0; i < fragment.sections().size(); i++) {
             var section = fragment.sections().get(i);
             // The section that is an else already says so by its keyword
-            line(indent, (i == 0) ? fragment.kind() + " " + escape(section.label()) : "else");
+            line(indent, (i == 0) ? kind(fragment) + " " + escape(section.label()) : "else");
             write(section.items(), indent + 1);
           }
           line(indent, "end");
         }
       }
     }
+  }
+
+  /** What was added or removed has no box of its own in Mermaid. */
+  private static String kind(Fragment fragment) {
+    return Comparison.isOwn(fragment)
+        ? "opt " + fragment.kind() : fragment.kind();
   }
 
   private void write(Call call, int indent) {

@@ -1,6 +1,8 @@
 package callseq;
 
 import callseq.Diagram.*;
+import com.intellij.psi.util.PsiUtilCore;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
@@ -109,6 +111,13 @@ final class DiagramPanel extends JPanel implements Disposable {
   /** As analyzed, and with the lanes as the user wants them. */
   private Diagram source;
   private Diagram diagram;
+  private final JButton compare = new JButton("Compare");
+  /** Kept for the old code that the diagram refers to. */
+  @SuppressWarnings("unused")
+  private Revision compared;
+  private String comparison = "";
+  private int requests;
+  private boolean disposed;
 
   /** Titled is told what the tab shows whenever that changes. */
   DiagramPanel(Project project, Page page, Consumer<String> titled) {
@@ -159,6 +168,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     var saved = new JButton("Saved");
     saved.addActionListener(e -> savedMenu().show(saved, 0, saved.getHeight()));
     controls.add(saved);
+    compare.setToolTipText("Show what was added and removed since a commit");
+    compare.addActionListener(e -> compareMenu().show(compare, 0, compare.getHeight()));
+    controls.add(compare);
     reset.addActionListener(e -> arrange(() -> page.lanes.reset()));
     reset.setVisible(false);
     controls.add(reset);
@@ -207,6 +219,8 @@ final class DiagramPanel extends JPanel implements Disposable {
     depth.setValue(page.depth);
     depthLabel.setText(page.callers ? "Levels up:" : "Depth:");
     back.setVisible(!past.isEmpty());
+    compare.setVisible(!page.callers);
+    compare.setText(page.compared == null ? "Compare" : "Compared with " + page.compared);
     forward.setVisible(!future.isEmpty());
     titled.accept(page.savedAs == null ? page.title : page.savedAs);
     if (page.hide != null) hide.setText(page.hide);
@@ -524,26 +538,88 @@ final class DiagramPanel extends JPanel implements Disposable {
         return;
       }
     }
+    var filter = excluded;
+    var drawn = page;
+    int request = ++requests;
+    status.setText("Reading the code…");
+    if (page.compared == null || page.callers) {
+      read(filter, null);
+      return;
+    }
+    // Git is not to be waited for while holding the lock that reading the code needs
+    AppExecutorUtil.getAppExecutorService().execute(() -> {
+      Revision loaded = null;
+      String problem = null;
+      try {
+        loaded = Revision.load(project, directory(drawn), drawn.compared);
+      } catch (IOException | RuntimeException e) {
+        problem = e.getMessage();
+      }
+      var revision = loaded;
+      var failure = problem;
+      SwingUtilities.invokeLater(() -> {
+        if (request != requests || disposed) return;
+        if (revision != null) {
+          read(filter, revision);
+        } else {
+          drawn.compared = null;
+          compare.setText("Compare");
+          read(filter, null);
+          comparison = "not compared: " + failure;
+        }
+      });
+    });
+  }
+
+  /** The directory of the code that a page starts from. */
+  private Path directory(Page drawn) throws IOException {
+    var directory = ReadAction.computeBlocking(() -> {
+      var start = drawn.start();
+      var file = (start == null) ? null : PsiUtilCore.getVirtualFile(start);
+      return (file == null || !file.isInLocalFileSystem()) ? null : file.toNioPath().getParent();
+    });
+    if (directory == null) throw new IOException("the code is not in a directory");
+    return directory;
+  }
+
+  /** What there is to draw, and in words how it compares to the revision, if with one. */
+  private record Drawn(Diagram diagram, String comparison) {}
+
+  private void read(Predicate<String> filter, Revision revision) {
+    comparison = "";
+    compared = revision;
     int levels = page.depth;
     var drawn = page;
     boolean callers = page.callers;
     boolean fields = isOn(Option.FIELDS);
     var follow = new Analyzer.Follow(isOn(Option.LIBRARIES), isOn(Option.JDK));
-    var filter = excluded;
     var classes = java.util.List.copyOf(page.chosen);
     var toggled = Map.copyOf(page.folds);
-    status.setText("Reading the code…");
     ReadAction.nonBlocking(() -> {
           var method = drawn.start();
-          if (method == null) return Optional.<Diagram>empty();
-          var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow);
-          return Optional.of(callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method));
+          if (method == null) return Optional.<Drawn>empty();
+          var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow, null);
+          var now = callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method);
+          if (revision == null) return Optional.of(new Drawn(now, ""));
+          var before = revision.of(method);
+          if (before == null) return Optional.of(new Drawn(now, "not there in " + revision.name));
+          var folds = new HashMap<>(toggled);
+          toggled.forEach((path, open) -> {
+            if (path.startsWith(Comparison.GONE)) folds.put(path.substring(Comparison.GONE.length()), open);
+          });
+          var result = Comparison.of(new Analyzer(project, levels, filter, classes, folds, fields, follow,
+              revision).analyze(before), now, revision.name);
+          return Optional.of(new Drawn(result.diagram(), result.summary()
+              + (revision.hasKotlinChanges() ? " (except in Kotlin)" : "")));
         })
         .inSmartMode(project)
         .expireWith(this)
         .coalesceBy(this)
-        .finishOnUiThread(ModalityState.any(), result -> result.ifPresentOrElse(
-            this::show, () -> status.setText("The method no longer exists.")))
+        .finishOnUiThread(ModalityState.any(), found -> found.ifPresentOrElse(
+            result -> {
+              if (!result.comparison().isEmpty()) comparison = result.comparison();
+              show(result.diagram());
+            }, () -> status.setText("The method no longer exists.")))
         .submit(AppExecutorUtil.getAppExecutorService())
         .onError(error -> {
           if (error instanceof CancellationException) return; // replaced by a newer request
@@ -635,6 +711,7 @@ final class DiagramPanel extends JPanel implements Disposable {
           : source.items().size() + " starting points, " + text;
     }
     if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
+    if (!comparison.isEmpty()) text += ", " + comparison;
     if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (page.callers ? "levels" : "depth") + ")";
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
@@ -682,6 +759,49 @@ final class DiagramPanel extends JPanel implements Disposable {
       });
     }
     return menu;
+  }
+
+  private JPopupMenu compareMenu() {
+    var menu = new JBPopupMenu();
+    if (page.compared != null) {
+      item(menu, "Stop Comparing", () -> compareWith(null));
+      menu.addSeparator();
+    }
+    item(menu, "With the Last Commit", () -> compareWith("HEAD"));
+    item(menu, "With a Branch or Tag…", this::chooseBranch);
+    item(menu, "With Another Commit…", () -> {
+      var commit = Messages.showInputDialog(project, "Commit, such as HEAD~3 or its hash:", "Compare",
+          null);
+      if (commit != null && !commit.isBlank()) compareWith(commit.strip());
+    });
+    return menu;
+  }
+
+  private void compareWith(String name) {
+    page.compared = name;
+    showPage();
+    refresh();
+  }
+
+  private void chooseBranch() {
+    var drawn = page;
+    AppExecutorUtil.getAppExecutorService().execute(() -> {
+      java.util.List<String> names;
+      try {
+        names = Revision.names(directory(drawn));
+      } catch (IOException | RuntimeException e) {
+        SwingUtilities.invokeLater(() -> status.setText("Could not read the branches: " + e.getMessage()));
+        return;
+      }
+      SwingUtilities.invokeLater(() -> {
+        if (disposed) return;
+        com.intellij.openapi.ui.popup.JBPopupFactory.getInstance().createPopupChooserBuilder(names)
+            .setTitle("Compare with")
+            .setNamerForFiltering(name -> name)
+            .setItemChosenCallback(this::compareWith)
+            .createPopup().showUnderneathOf(compare);
+      });
+    });
   }
 
   private JPopupMenu savedMenu() {
@@ -849,7 +969,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     item(menu, "Go to Method", () -> open(call.target(), true));
     item(menu, "Go to Where It Is Called", () -> open(call.site(), true));
     var method = ReadAction.computeBlocking(() -> Kotlin.method(call.target().getElement()));
-    if (method != null && ReadAction.computeBlocking(() -> Kotlin.hasBody(method))) {
+    // One of the older code is not something to start from
+    if (method != null && !call.path().startsWith(Comparison.GONE)
+        && ReadAction.computeBlocking(() -> Kotlin.hasBody(method))) {
       item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
       item(menu, "Paths to Here", () -> SequenceToolWindow.open(project, method, true));
       item(menu, "Go into It in This Tab", () -> visit(new Page(method, false)));
@@ -903,6 +1025,12 @@ final class DiagramPanel extends JPanel implements Disposable {
     hideChanged();
   }
 
+  /** The file that an element is in, which for older code is only in memory. */
+  private static VirtualFile fileOf(SmartPsiElementPointer<? extends PsiElement> pointer) {
+    var element = pointer.getElement();
+    return (element == null) ? null : element.getContainingFile().getViewProvider().getVirtualFile();
+  }
+
   /** Where an element is, by its name if it has one, or null if it no longer exists. */
   private static TextRange rangeOf(SmartPsiElementPointer<? extends PsiElement> pointer) {
     var element = pointer.getElement();
@@ -913,7 +1041,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private void open(SmartPsiElementPointer<? extends PsiElement> pointer, boolean focus) {
-    var file = pointer.getVirtualFile();
+    var file = ReadAction.computeBlocking(() -> fileOf(pointer));
     var range = ReadAction.computeBlocking(() -> rangeOf(pointer));
     if (file == null || range == null) {
       status.setText("That code no longer exists. Press Refresh.");
@@ -927,5 +1055,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     return view;
   }
 
-  @Override public void dispose() {}
+  @Override public void dispose() {
+    disposed = true;
+  }
 }

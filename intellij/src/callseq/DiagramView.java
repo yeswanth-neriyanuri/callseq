@@ -31,6 +31,7 @@ final class DiagramView extends JComponent {
 
   private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
 
+  private static final Color ADDED = new JBColor(new Color(0x208A3C), new Color(0x5FB874));
   private static final Color REMARK = new JBColor(new Color(0x00797B), new Color(0x52B8BA));
   private static final Color FIELD = new JBColor(new Color(0x8A5A00), new Color(0xC9A26D));
 
@@ -52,14 +53,14 @@ final class DiagramView extends JComponent {
   private static final double MIN_SCALE = 0.6;
 
   /** An arrow's row. */
-  record Arrow(Call call, int y, int x1, int x2, Rectangle bounds) {}
+  record Arrow(Call call, int y, int x1, int x2, Rectangle bounds, Color color) {}
   /** The line for an exit or a lock change, which have no arrow. */
   private record Note(String text, Color color, boolean exit, int x, int baseline,
       Rectangle bounds) {}
   /** The rows that run under the same locks. */
   private record Band(int top, int bottom, List<HeldLock> locks) {}
   /** The outline of a fragment, or the divider of its later sections. */
-  private record Box(Rectangle bounds, String kind, String label, boolean divider) {}
+  private record Box(Rectangle bounds, String kind, String label, boolean divider, Color color) {}
   /** The span in which a method is running. */
   private record Bar(Rectangle bounds, Color color) {}
 
@@ -79,6 +80,8 @@ final class DiagramView extends JComponent {
   private final boolean contexts;
   private final boolean detailed;
   private final List<Box> boxes = new ArrayList<>();
+  /** The color of what is only in one of two diagrams that are compared, while laying that out. */
+  private Color changed;
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
   private double zoom = 1;
@@ -208,6 +211,7 @@ final class DiagramView extends JComponent {
   }
 
   private Color threadColor(Context context) {
+    if (changed != null) return changed;
     return (!contexts || context.task() == null) ? ARROW
         : taskColors.computeIfAbsent(context.task(), t -> THREADS[taskColors.size() % THREADS.length]);
   }
@@ -276,7 +280,7 @@ final class DiagramView extends JComponent {
     y += row;
     extendBand(bounds, call.context());
     var color = threadColor(call.context());
-    arrows.add(new Arrow(call, y - pad, x1, x2, bounds));
+    arrows.add(new Arrow(call, y - pad, x1, x2, bounds, color));
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
     if (call.body().isEmpty()) return bounds;
 
@@ -291,6 +295,18 @@ final class DiagramView extends JComponent {
   }
 
   private Rectangle layoutFragment(Fragment fragment, int nesting) {
+    var outer = changed;
+    if (fragment.kind().equals(Comparison.ADDED)) changed = ADDED;
+    if (fragment.kind().equals(Comparison.REMOVED)) changed = STOP;
+    var color = (changed == outer) ? LINE : changed;
+    try {
+      return layoutFragment(fragment, nesting, color);
+    } finally {
+      changed = outer;
+    }
+  }
+
+  private Rectangle layoutFragment(Fragment fragment, int nesting, Color color) {
     int top = y;
     int index = boxes.size();
     Rectangle extent = null;
@@ -311,7 +327,7 @@ final class DiagramView extends JComponent {
       var label = "[" + fragment.sections().get(i).label() + "]";
       var bounds = (i == 0) ? outline
           : new Rectangle(outline.x, dividers.get(i), outline.width, y - dividers.get(i));
-      boxes.add(index + i, new Box(bounds, (i == 0) ? fragment.kind() : "", label, i > 0));
+      boxes.add(index + i, new Box(bounds, (i == 0) ? fragment.kind() : "", label, i > 0, color));
     }
     y += pad;
     width = Math.max(width, outline.x + outline.width + pad);
@@ -426,7 +442,7 @@ final class DiagramView extends JComponent {
       for (var pointer : List.of(arrow.call().site(), arrow.call().target())) {
         // Not the pointer's own range, which it lacks for a method known from the index
         var element = file.equals(pointer.getVirtualFile()) ? pointer.getElement() : null;
-        if (element == null || !element.getTextRange().containsOffset(offset)) continue;
+        if (element == null || arrow.call().path().startsWith(Comparison.GONE) || !element.getTextRange().containsOffset(offset)) continue;
         int size = element.getTextLength();
         // Of several calls to the same, stay on the selected one
         if (size < length || (size == length && arrow == selected)) {
@@ -512,7 +528,7 @@ final class DiagramView extends JComponent {
       int at = (int) (arrow.y() * scaleY);
       int from = (int) (arrow.x1() * scaleX);
       int to = (int) (arrow.x2() * scaleX);
-      g.setColor(threadColor(arrow.call().context()));
+      g.setColor(arrow.color());
       g.drawLine(from, at, (from == to) ? to + 2 : to, at);
     }
     // Over everything else, as they are what one looks for
@@ -592,7 +608,7 @@ final class DiagramView extends JComponent {
 
   private void paintBox(Graphics2D g, Box box, Stroke solid, Stroke dashed) {
     var bounds = box.bounds();
-    g.setColor(LINE);
+    g.setColor(box.color());
     if (box.divider()) {
       g.setStroke(dashed);
       g.drawLine(bounds.x, bounds.y, bounds.x + bounds.width, bounds.y);
@@ -604,7 +620,7 @@ final class DiagramView extends JComponent {
     int baseline = bounds.y + metrics.getAscent() + pad / 2;
     if (!box.kind().isEmpty()) {
       g.setFont(getFont().deriveFont(Font.BOLD));
-      text(g, box.kind(), x, baseline, UIUtil.getLabelForeground());
+      text(g, box.kind(), x, baseline, box.color() == LINE ? UIUtil.getLabelForeground() : box.color());
       x += g.getFontMetrics().stringWidth(box.kind()) + pad;
       g.setFont(getFont());
     }
@@ -623,7 +639,7 @@ final class DiagramView extends JComponent {
     int direction;
     int label = labelX(arrow);
     int labelY = arrow.y() - half;
-    var color = threadColor(arrow.call().context());
+    var color = arrow.color();
     g.setColor(color);
     g.setStroke(arrow.call().async() ? dashed : solid);
     if (arrow.x1() == arrow.x2()) {

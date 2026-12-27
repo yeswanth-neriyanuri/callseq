@@ -70,6 +70,7 @@ public final class TestStarter implements ApplicationStarter {
       testLibraries();
       testKotlin();
       testSaved();
+      testCompare();
       return;
     }
     testSample();
@@ -84,6 +85,7 @@ public final class TestStarter implements ApplicationStarter {
     testFind();
     testExport();
     testCaffeine();
+    testCaffeineSince();
     testCaffeinePaths();
     testSpring();
     for (var name : List.of("locks", "caffeine", "caffeine-paths", "spring")) {
@@ -521,6 +523,59 @@ public final class TestStarter implements ApplicationStarter {
     has(panel, "Shelf.put()");
     has(panel, "Box.open()");
     has(panel, "Shelf.step() [target]");
+  }
+
+  private void testCompare() throws Exception {
+    var panel = show("versions.Shop", "sell");
+    var plain = text(panel).split("\n", 2)[1];
+    invoke(panel, "compareWith", "main");
+    await(panel, "compared with main");
+    var lines = text(panel);
+    java.nio.file.Files.writeString(output.resolve("compared.txt"), lines);
+    picture(panel, "compared.png");
+    check("compared with main", """
+        Shop.sell()
+        Desk.greet() - [was greet(item)]
+        Desk.count()
+        Desk.count()
+        removed since main
+        Desk.stamp() -
+        Desk.count()
+        Desk.count()
+        opt item.isEmpty() || item == null (was item.isEmpty())
+        Desk.greet() + [shown above]
+        added since main
+        Desk.close() -
+        Desk.count()
+        Desk.count()
+        removed since main
+        Ledger.write() -
+        Ledger.flush()
+        Payment.pay() [2 implementations]
+        added since main
+        locks this Shop
+        Archive.keep() {this Shop}
+        unlocks this Shop
+        Cash.pay()
+        was opt known()
+        Desk.count() [was count("loud")]
+        Desk.close() + [changed inside] [shown above]
+        """, lines.split("\n", 2)[1]);
+    edt(() -> { click(panel, "Ledger.flush()"); return null; });
+    check("the old code opens", "flush", wordAtCaret());
+    menuItem(panel, "compareMenu", "With the Last Commit");
+    await(panel, "compared with HEAD");
+    has(panel, "Cash.pay()");
+    has(panel, "removed since HEAD\nPayment.pay()");
+    invoke(panel, "compareWith", "nothing-like-it");
+    await(panel, "not compared: git does not know that name");
+    check("shown without", plain, text(panel).split("\n", 2)[1]);
+    var same = show("versions.Desk", "greet");
+    invoke(same, "compareWith", "main");
+    await(same, "the same as main");
+    var added = show("versions.Archive", "keep");
+    invoke(added, "compareWith", "main");
+    await(added, "not there in main");
   }
 
   private void testSaved() throws Exception {
@@ -1307,6 +1362,28 @@ public final class TestStarter implements ApplicationStarter {
     System.out.printf("Spring depth 6: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
     java.nio.file.Files.writeString(output.resolve("spring-warnings.txt"), String.join("\n", warnings(panel)));
+  }
+
+  private void testCaffeineSince() throws Exception {
+    var panel = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "afterWrite");
+    long start = System.nanoTime();
+    invoke(panel, "compareWith", "v3.2.0");
+    await(panel, "compared with v3.2.0");
+    long first = System.nanoTime();
+    invoke(panel, "compareWith", null);
+    awaitGone(panel, "compared with");
+    long second = System.nanoTime();
+    invoke(panel, "compareWith", "v3.2.0");
+    await(panel, "compared with v3.2.0");
+    System.out.println("compared in " + (first - start) / 1_000_000 + " ms, again in "
+        + (System.nanoTime() - second) / 1_000_000);
+    java.nio.file.Files.writeString(output.resolve("compared-caffeine.txt"), text(panel)
+        + "\n" + edt(() -> {
+          var status = panel.getClass().getDeclaredField("status");
+          status.setAccessible(true);
+          return ((JLabel) status.get(panel)).getToolTipText();
+        }));
+    picture(panel, "compared-caffeine.png");
   }
 
   private void testCaffeine() throws Exception {

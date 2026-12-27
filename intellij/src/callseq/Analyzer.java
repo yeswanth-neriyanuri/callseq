@@ -68,6 +68,7 @@ final class Analyzer {
   private PsiMethod goal;
   private Set<PsiMethod> leading;
   private boolean includeTests;
+  private final Revision revision;
   private Spring spring;
   private boolean truncated;
   private int calls;
@@ -75,11 +76,12 @@ final class Analyzer {
 
   /**
    * Folds maps a call's path to whether the user opened or closed it, overriding the depth. Fields
-   * is whether to include the uses of fields that can change.
+   * is whether to include the uses of fields that can change. Revision is null for the present code.
    */
   Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen,
-      Map<String, Boolean> folds, boolean fields, Follow follow) {
+      Map<String, Boolean> folds, boolean fields, Follow follow, Revision revision) {
     this.follow = follow;
+    this.revision = revision;
     this.fields = fields;
     this.project = project;
     this.maxDepth = maxDepth;
@@ -720,7 +722,7 @@ final class Analyzer {
     @Override public void visitMethodCallExpression(PsiMethodCallExpression expression) {
       var qualifier = expression.getMethodExpression().getQualifierExpression();
       visit(qualifier);
-      var method = expression.resolveMethod();
+      var method = then(expression.resolveMethod(), expression);
       if (method != null && visitLock(expression)) return;
       if (method != null && path != null && waits(method)) {
         warnings.waiting(ownerAndName(method) + "()", context.locks(), path, expression);
@@ -763,8 +765,9 @@ final class Analyzer {
       visit(expression.getQualifier());
       // A class without an explicit constructor resolves to none, which is not a failure
       var type = expression.getClassOrAnonymousClassReference();
-      boolean known = (type != null) && (type.resolve() != null);
-      var constructor = expression.resolveMethod();
+      boolean known = (type != null)
+          && (type.resolve() != null || (revision != null && revision.hasClass(type)));
+      var constructor = then(expression.resolveMethod(), expression);
       if (constructor == null && known) {
         visit(expression.getArgumentList());
       } else {
@@ -902,7 +905,8 @@ final class Analyzer {
 
     @Override public void visitMethodReferenceExpression(PsiMethodReferenceExpression expression) {
       visit(expression.getQualifierExpression());
-      if (expression.resolve() instanceof PsiMethod method && isSource(method)) {
+      if (expression.resolve() instanceof PsiMethod now && then(now, expression) instanceof PsiMethod method
+          && isSource(method)) {
         fragment("opt", "when the method reference is run",
             () -> emit(resolve(method, null), method, expression, false));
       }
@@ -1169,7 +1173,8 @@ final class Analyzer {
       return List.of(new Code(lambda, captured));
     }
     if (value instanceof PsiMethodReferenceExpression reference) {
-      return (reference.resolve() instanceof PsiMethod method && isSource(method))
+      return (reference.resolve() instanceof PsiMethod now && then(now, reference) instanceof PsiMethod method
+          && isSource(method))
           ? List.of(resolve(method, null)) : null;
     }
     if (value instanceof PsiConditionalExpression conditional) {
@@ -1180,8 +1185,10 @@ final class Analyzer {
     if (PsiTypes.nullType().equals(value.getType())) return List.of();
 
     var type = PsiUtil.resolveClassInClassTypeOnly(value.getType());
-    if (type != null && InheritanceUtil.isInheritorOrSelf(type, sam.getContainingClass(), true)) {
-      var method = MethodSignatureUtil.findMethodBySuperMethod(type, sam, true);
+    var declared = (revision == null) ? sam : revision.now(sam);
+    if (type != null && InheritanceUtil.isInheritorOrSelf(type, declared.getContainingClass(), true)) {
+      var method = MethodSignatureUtil.findMethodBySuperMethod(type, declared, true);
+      if (method != null) method = then(method, null);
       if (method != null && Kotlin.hasBody(method) && isSource(method)) {
         return List.of(new Code(method, Map.of()));
       }
@@ -1489,8 +1496,12 @@ final class Analyzer {
       var scope = declared != method ? GlobalSearchScope.allScope(project)
           : GlobalSearchScope.projectScope(project);
       known = OverridingMethodsSearch.search(declared, scope, true)
-          .findAll().stream().map(m -> declared != method ? followed(m) : m)
+          .findAll().stream().map(m -> then(m, null)).filter(Objects::nonNull)
+          .map(m -> declared != method ? followed(m) : m)
           .filter(m -> Kotlin.hasBody(m) && (includeTests || !isTest(m))).toList();
+      if (revision != null) {
+        known = Stream.concat(known.stream(), revision.goneImplementations(declared).stream()).toList();
+      }
       overriders.put(method, known);
     }
     return known;
@@ -1498,6 +1509,7 @@ final class Analyzer {
 
   /** The class file's version of an abstract method in a library's source, which searches know. */
   private PsiMethod compiled(PsiMethod method) {
+    if (revision != null && revision.now(method) != method) return revision.now(method);
     var file = PsiUtilCore.getVirtualFile(method);
     if (method.getBody() != null || method instanceof PsiCompiledElement || file == null
         || !ProjectFileIndex.getInstance(project).isInLibrarySource(file)) return method;
@@ -1518,6 +1530,7 @@ final class Analyzer {
   }
 
   private boolean isSource(PsiMethod method) {
+    if (Revision.isGone(method)) return true;
     var file = PsiUtilCore.getVirtualFile(method);
     if (file == null || method.getContainingClass() == null) return false;
     var index = ProjectFileIndex.getInstance(project);
@@ -1530,8 +1543,19 @@ final class Analyzer {
         .matches("(java|javax|jdk|sun|com\\.sun)\\..*") ? follow.jdk() : follow.libraries();
   }
 
+  /**
+   * The method in the revision that is drawn, or null if it has none. The site is where it is
+   * called, to look for one that the present code has no more, or null.
+   */
+  private PsiMethod then(PsiMethod method, PsiElement site) {
+    if (revision == null) return method;
+    var found = (method == null) ? null : revision.of(method);
+    return (found == null && site != null) ? revision.called(site) : found;
+  }
+
   /** The source of a library's method, if that is to be followed and is attached. */
-  private PsiMethod followed(PsiMethod method) {
+  private PsiMethod followed(PsiMethod now) {
+    var method = Objects.requireNonNullElse(then(now, null), now);
     return method instanceof PsiCompiledElement && method.getContainingClass() != null
         && isFollowed(method) && method.getNavigationElement() instanceof PsiMethod source
         && !(source instanceof PsiCompiledElement) && source.getBody() != null ? source : method;

@@ -73,6 +73,11 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
           implementations, path, fold, context, newBody);
     }
 
+    Call with(List<String> newMarks, String newPath, List<Item> newBody) {
+      return new Call(from, to, className, methodName, arguments, note, newMarks, async, target, site,
+          implementations, newPath, fold, context, newBody);
+    }
+
     /** Detailed is whether to tell what the call passes. */
     String label(boolean detailed) {
       return methodName + (methodName.startsWith("lambda") ? ""

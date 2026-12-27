@@ -22,6 +22,8 @@ final class Page {
   /** What the user noted about calls, by their path. */
   final Map<String, String> notes = new HashMap<>();
   int depth;
+  /** The branch, tag or commit to compare with, or null. */
+  String compared;
   /** The name that it is saved by, or null. */
   String savedAs;
   /** What it was saved with as hidden, or null to leave that as it is. */
