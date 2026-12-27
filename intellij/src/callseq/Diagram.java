@@ -4,6 +4,7 @@ import com.intellij.psi.PsiElement;
 import com.intellij.psi.SmartPsiElementPointer;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /** A sequence diagram: the classes across the top, and the calls between them in order. */
 record Diagram(List<String> lifelines, List<Item> items, int calls,
@@ -73,6 +74,20 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
     String text() {
       return (lock.isTransaction() ? taken ? "begins " : "ends " : taken ? "locks " : "unlocks ")
           + lock.name();
+    }
+  }
+
+  /** Uses of fields that can change, with nothing drawn in between. */
+  record FieldUse(int lane, List<Access> accesses, Context context) implements Item {
+    String text() {
+      return accesses.stream().map(Access::text).distinct().collect(Collectors.joining(", "));
+    }
+  }
+
+  /** The kind is reads, writes, or updates for both at once. */
+  record Access(String kind, String field) {
+    String text() {
+      return kind + " " + field;
     }
   }
 

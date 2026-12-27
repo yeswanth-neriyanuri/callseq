@@ -32,6 +32,7 @@ final class Analyzer {
   private final Predicate<String> excluded;
   private final List<PsiClass> chosen;
   private final Map<String, Boolean> folds;
+  private final boolean fields;
 
   private final Map<PsiClass, Integer> lifelines = new LinkedHashMap<>();
   private final Map<PsiMethod, List<PsiMethod>> overriders = new HashMap<>();
@@ -50,9 +51,13 @@ final class Analyzer {
   private int calls;
   private int tasks;
 
-  /** Folds maps a call's path to whether the user opened or closed it, overriding the depth. */
+  /**
+   * Folds maps a call's path to whether the user opened or closed it, overriding the depth. Fields
+   * is whether to include the uses of fields that can change.
+   */
   Analyzer(Project project, int maxDepth, Predicate<String> excluded, Collection<String> chosen,
-      Map<String, Boolean> folds) {
+      Map<String, Boolean> folds, boolean fields) {
+    this.fields = fields;
     this.project = project;
     this.maxDepth = maxDepth;
     this.excluded = excluded;
@@ -218,6 +223,8 @@ final class Analyzer {
     for (var item : items) {
       if (item instanceof Call call) {
         call.context().locks().forEach(lock -> used.add(lock.key()));
+      } else if (item instanceof FieldUse use) {
+        use.context().locks().forEach(lock -> used.add(lock.key()));
       } else if (item instanceof Fragment fragment) {
         fragment.sections().forEach(section -> collectLocks(section.items(), used));
       }
@@ -243,6 +250,7 @@ final class Analyzer {
         case Exit exit -> {
           if (exit.loopOnly() ? loops : follows) result.addFirst(exit);
         }
+        case FieldUse use -> result.addFirst(use);
         case LockChange change -> {
           if (locks.contains(change.lock().key())) result.addFirst(change);
         }
@@ -291,6 +299,7 @@ final class Analyzer {
       case Call call -> true;
       case Exit exit -> false;
       case LockChange change -> false;
+      case FieldUse use -> false;
       case Fragment fragment -> fragment.sections().stream()
           .flatMap(s -> s.items().stream()).anyMatch(Analyzer::hasCall);
     };
@@ -543,6 +552,14 @@ final class Analyzer {
       visit(qualifier);
       var method = expression.resolveMethod();
       if (method != null && visitLock(expression, method)) return;
+      if (fields && method != null && qualifier instanceof PsiReferenceExpression reference
+          && reference.resolve() instanceof PsiField field && isAtomic(field)) {
+        visit(expression.getArgumentList());
+        var name = method.getName();
+        use(name.matches("get(Plain|Opaque|Acquire)?|(int|long)Value|sum") ? "reads"
+            : name.matches("(lazyS|s)et.*") ? "writes" : "updates", reference, field);
+        return;
+      }
       if (qualifier != null && method != null
           && method.equals(LambdaUtil.getFunctionalInterfaceMethod(method.getContainingClass()))) {
         var functions = functions(qualifier, method, code.functions(), new HashSet<>());
@@ -707,6 +724,36 @@ final class Analyzer {
         fragment("opt", "when the method reference is run",
             () -> emit(resolve(method, null), method, expression, false));
       }
+    }
+
+    /** The field is named as in the code, which tells whose it is. */
+    void use(String kind, PsiReferenceExpression reference, PsiField field) {
+      // Beside the paths to a method, they would only be in the way
+      if (!fields || leading != null) return;
+      var access = new Access(kind, (field.hasModifierProperty(PsiModifier.VOLATILE) ? "volatile " : "")
+          + shorten(reference, 30).replaceFirst("^this\\.", ""));
+      if (!out.isEmpty() && out.get(out.size() - 1) instanceof FieldUse last
+          && last.context().equals(context)) {
+        out.set(out.size() - 1, new FieldUse(self,
+            Stream.concat(last.accesses().stream(), Stream.of(access)).toList(), context));
+      } else {
+        out.add(new FieldUse(self, List.of(access), context));
+      }
+    }
+
+    @Override public void visitReferenceExpression(PsiReferenceExpression expression) {
+      super.visitReferenceExpression(expression);
+      if (fields && expression.resolve() instanceof PsiField field && isState(field)) {
+        boolean written = PsiUtil.isAccessedForWriting(expression);
+        use(!written ? "reads" : PsiUtil.isAccessedForReading(expression) ? "updates" : "writes",
+            expression, field);
+      }
+    }
+
+    /** A value is computed before it is written. */
+    @Override public void visitAssignmentExpression(PsiAssignmentExpression expression) {
+      visit(expression.getRExpression());
+      visit(expression.getLExpression());
     }
 
     void exit(String label, boolean loopOnly) {
@@ -990,6 +1037,24 @@ final class Analyzer {
     return values;
   }
 
+  /** Whether a field of the project can change, so that when it is used matters. */
+  private boolean isState(PsiField field) {
+    return field.getContainingClass() != null && !field.hasModifierProperty(PsiModifier.FINAL)
+        && !(field instanceof PsiCompiledElement);
+  }
+
+  private static boolean isAtomic(PsiField field) {
+    var type = PsiUtil.resolveClassInClassTypeOnly(field.getType());
+    return type != null && String.valueOf(type.getQualifiedName())
+        .startsWith("java.util.concurrent.atomic.") && !(field instanceof PsiCompiledElement);
+  }
+
+  private boolean writesState(PsiParameterListOwner element) {
+    return PsiTreeUtil.findChildrenOfType(element.getBody(), PsiReferenceExpression.class).stream()
+        .anyMatch(r -> PsiUtil.isAccessedForWriting(r) && r.resolve() instanceof PsiField field
+            && isState(field));
+  }
+
   /** The method that a parameter's functional interface declares, or null if it is not one. */
   private PsiMethod functionType(PsiMethod method, int index) {
     var parameter = method.getParameterList().getParameter(index);
@@ -1068,7 +1133,9 @@ final class Analyzer {
 
   private boolean isHidden(PsiParameterListOwner element) {
     if (excluded.test(nameOf(ownerOf(element)) + "." + nameOf(element).replace("new ", ""))) return true;
-    if (!(element instanceof PsiMethod method) || !isAbstract(method)) return isTrivial(element);
+    if (!(element instanceof PsiMethod method) || !isAbstract(method)) {
+      return isTrivial(element) && !(fields && writesState(element));
+    }
     var candidates = implementations(method);
     return !candidates.isEmpty() && candidates.stream().allMatch(Analyzer::isTrivial);
   }

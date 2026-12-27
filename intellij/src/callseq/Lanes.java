@@ -95,6 +95,7 @@ final class Lanes {
         }
         case Exit exit -> used.add(exit.lane());
         case LockChange change -> used.add(change.lane());
+        case FieldUse use -> used.add(use.lane());
         case Fragment fragment -> {
           for (var section : fragment.sections()) calls += collect(section.items(), used);
         }
@@ -111,6 +112,7 @@ final class Lanes {
           exit.loopOnly(), exit.context());
       case LockChange change -> new LockChange(lanes.indexOf(change.lane()), change.lock(),
           change.taken(), change.context());
+      case FieldUse use -> new FieldUse(lanes.indexOf(use.lane()), use.accesses(), use.context());
       case Fragment fragment -> new Fragment(fragment.kind(), fragment.sections().stream()
           .map(s -> new Section(s.label(), renumber(s.items(), lanes))).toList());
     }).toList();
@@ -161,6 +163,9 @@ final class Lanes {
           // It is the method that was left out which returns, not the one that these are now in
           case Exit exit -> {
             if (!lifted) kept.add(exit);
+          }
+          case FieldUse use -> {
+            if (!lifted) kept.add(use);
           }
           case LockChange change -> {
             if (!lifted || !focused) {

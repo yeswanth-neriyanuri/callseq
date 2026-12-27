@@ -31,6 +31,8 @@ final class DiagramView extends JComponent {
 
   private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
 
+  private static final Color FIELD = new JBColor(new Color(0x8A5A00), new Color(0xC9A26D));
+
   private static final Color[] THREADS = {
     new JBColor(new Color(0x9B45C9), new Color(0xC58AE0)),
     new JBColor(new Color(0x208A3C), new Color(0x5FB874)),
@@ -142,6 +144,7 @@ final class DiagramView extends JComponent {
         case Fragment fragment -> fragment.sections().forEach(s -> widen(s.items(), gaps));
         case Exit exit -> {} // may cross the lifelines
         case LockChange change -> {}
+        case FieldUse use -> {}
       }
     }
   }
@@ -157,6 +160,7 @@ final class DiagramView extends JComponent {
         case Exit exit -> layoutNote(exit.text(), STOP, true, exit.lane(), exit.context());
         case LockChange change -> layoutNote(change.text(), UIUtil.getContextHelpForeground(),
             false, change.lane(), change.context());
+        case FieldUse use -> layoutNote(use.text(), FIELD, false, use.lane(), use.context());
       };
       extent = (extent == null) ? bounds : extent.union(bounds);
     }

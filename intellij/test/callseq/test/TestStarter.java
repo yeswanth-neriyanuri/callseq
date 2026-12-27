@@ -73,6 +73,7 @@ public final class TestStarter implements ApplicationStarter {
     testStored();
     testFolding();
     testLocks();
+    testFields();
     testPaths();
     testFind();
     testExport();
@@ -295,6 +296,38 @@ public final class TestStarter implements ApplicationStarter {
         && System.nanoTime() < deadline) Thread.sleep(50);
     check("unticking removes the lock lines", true, view(panel).getPreferredSize().height < height);
     edt(() -> { field(panel, JCheckBox.class).doClick(0); return null; });
+  }
+
+  private void testFields() throws Exception {
+    var panel = show("Fields", "entry");
+    hasNot(panel, "reads");
+    hasNot(panel, "setReady");
+    menuItem(panel, "optionsMenu", "Show Reads and Writes of Fields");
+    await(panel, "writes count");
+    var expected = """
+        Fields.entry()
+        Fields.compute()
+        writes count
+        Fields.setReady() -
+        writes volatile ready
+        reads count
+        opt count > LIMIT
+        updates count, reads next, updates next.count
+        locks this Fields
+        writes volatile ready
+        unlocks this Fields
+        updates hits, reads hits
+        exit hits.get() > by -> entry returns
+        Fields.leaf() -
+        writes next, writes count
+        Fields.idle()
+        """;
+    check("uses of fields", expected, text(panel).split("\n", 2)[1]);
+    picture(panel, "fields.png");
+    var large = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "maintenance");
+    has(large, "writes");
+    menuItem(panel, "optionsMenu", "Show Reads and Writes of Fields");
+    awaitGone(panel, "writes count");
   }
 
   private void testPaths() throws Exception {
@@ -1187,7 +1220,7 @@ public final class TestStarter implements ApplicationStarter {
             .append(values.get("async").equals(true) ? " async" : "").append(context(values)).append('\n');
       }
       case "Fragment" -> lines.append(values.get("kind")).append(' ');
-      case "LockChange" -> lines.append(call(item, "text")).append('\n');
+      case "LockChange", "FieldUse" -> lines.append(call(item, "text")).append('\n');
       case "Exit" -> lines.append("exit ").append(values.get("condition")).append(" -> ")
           .append(values.get("label")).append('\n');
       case "Section" -> lines.append(values.get("label")).append('\n');

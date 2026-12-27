@@ -35,6 +35,7 @@ final class Mermaid {
         case LockChange change -> {
           if (contexts) note(change.lane(), change.text(), indent);
         }
+        case FieldUse use -> note(use.lane(), use.text(), indent);
         case Fragment fragment -> {
           for (int i = 0; i < fragment.sections().size(); i++) {
             var section = fragment.sections().get(i);
