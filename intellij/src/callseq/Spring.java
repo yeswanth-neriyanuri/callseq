@@ -395,7 +395,9 @@ final class Spring {
       }
       found.removeIf(m -> m.getBody() == null || m.hasModifierProperty(PsiModifier.STATIC)
           || !m.getContainingFile().isPhysical());
-      listeners = List.copyOf(found);
+      // Those that wait for the transaction run after the others
+      listeners = found.stream().sorted(Comparator.comparing((PsiMethod m) -> phase(m) != null)
+          .thenComparing(Analyzer.IN_SOURCE)).toList();
     }
     return listeners;
   }

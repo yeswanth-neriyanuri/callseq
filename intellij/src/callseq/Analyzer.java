@@ -1318,9 +1318,14 @@ final class Analyzer {
     SearchScope scope = nearby ? new LocalSearchScope(element.getContainingFile())
         : GlobalSearchScope.projectScope(project);
     return ReferencesSearch.search(element, scope).findAll().stream().map(PsiReference::getElement)
-        .sorted(Comparator.comparing((PsiElement e) -> e.getContainingFile().getName())
-            .thenComparing(PsiElement::getTextOffset)).toList();
+        .sorted(IN_SOURCE).toList();
   }
+
+  /** The order in the source, by file. A search finds things in any order. */
+  static final Comparator<PsiElement> IN_SOURCE =
+      Comparator.comparing((PsiElement e) -> e.getContainingFile().getName())
+          .thenComparing(PsiElement::getTextOffset)
+          .thenComparing(e -> String.valueOf(PsiUtilCore.getVirtualFile(e)));
 
   private static List<Code> merge(List<List<Code>> branches) {
     var found = branches.stream().filter(Objects::nonNull).flatMap(List::stream).distinct().toList();
@@ -1556,7 +1561,8 @@ final class Analyzer {
       known = OverridingMethodsSearch.search(declared, scope, true)
           .findAll().stream().map(m -> then(m, null)).filter(Objects::nonNull)
           .map(m -> declared != method ? followed(m) : m)
-          .filter(m -> Kotlin.hasBody(m) && (includeTests || !isTest(m))).toList();
+          .filter(m -> Kotlin.hasBody(m) && (includeTests || !isTest(m)))
+          .sorted(IN_SOURCE).toList();
       if (revision != null) {
         known = Stream.concat(known.stream(), revision.goneImplementations(declared).stream()).toList();
       }

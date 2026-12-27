@@ -82,6 +82,7 @@ public final class TestStarter implements ApplicationStarter {
     testFields();
     testSplits();
     testQueues();
+    testOrder();
     testJdk();
     testPaths();
     testFind();
@@ -438,6 +439,13 @@ public final class TestStarter implements ApplicationStarter {
       for (var warning : (List<?>) call(diagram(panel), "warnings")) texts.add((String) call(warning, "text"));
       return texts;
     });
+  }
+
+  private void testOrder() throws Exception {
+    var labels = text(show("Many", "goal", "callseq.ShowCallers")).lines()
+        .filter(line -> line.startsWith("opt if it is ")).map(line -> line.substring(13)).toList();
+    check("classes in the order of the source",
+        List.of("Golf", "Bravo", "Hotel", "Alpha", "Foxtrot", "Delta", "Echo", "Charlie"), labels);
   }
 
   private void testQueues() throws Exception {

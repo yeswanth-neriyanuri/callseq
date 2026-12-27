@@ -8,6 +8,7 @@ import com.intellij.psi.search.searches.ReferencesSearch;
 import com.intellij.psi.util.*;
 import java.util.*;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * Finds the methods that lead to a method, up to some number of calls away. A lambda counts as
@@ -121,7 +122,8 @@ final class CallerFinder {
       addUsers(publication, found, new HashSet<>());
     }
     found.remove(method);
-    return found;
+    // Where a cycle of calls is started from depends on the order
+    return found.stream().sorted(Analyzer.IN_SOURCE).collect(Collectors.toCollection(LinkedHashSet::new));
   }
 
   /** Whether a bean implements the method of a library's interface, through which it is called. */
