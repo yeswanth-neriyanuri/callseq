@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>callseq</id>
   <name>Call Sequence</name>
-  <version>0.20.0</version>
+  <version>0.20.1</version>
   <vendor>Yeshwanth Neriyanuri</vendor>
   <description><![CDATA[
     Draws a sequence diagram of everything a Java or Kotlin method calls, to any depth.

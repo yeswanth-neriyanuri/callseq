@@ -291,7 +291,7 @@ public final class TestStarter implements ApplicationStarter {
         Locks.free()
         """;
     check("locks and tasks", expected, text(panel).split("\n", 2)[1]);
-    checkBands(panel);
+    checkShades(panel);
     picture(panel, "locks.png");
     edt(() -> {
       com.intellij.ui.JBColor.setDark(true);
@@ -838,11 +838,11 @@ public final class TestStarter implements ApplicationStarter {
         + "BoundedLocalCache.maintenance() - {evictionLock}\n"
         + "BoundedLocalCache.evictEntries() [target] {evictionLock}\n");
     hasNot(panel, "\nBoundedLocalCache.expireEntries() [has callers");
-    checkBands(panel);
+    checkShades(panel);
     darkPicture(panel, "caffeine-paths-dark.png");
     java.nio.file.Files.writeString(output.resolve("caffeine-paths.txt"), text(panel));
     picture(panel, "caffeine-paths.png");
-    checkBands(show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "evictEntry",
+    checkShades(show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "evictEntry",
         "callseq.ShowCallers"));
     var access = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "onAccess",
         "callseq.ShowCallers");
@@ -1279,23 +1279,27 @@ public final class TestStarter implements ApplicationStarter {
         com.intellij.openapi.actionSystem.ActionUiKind.NONE, null));
   }
 
-  /** Shading must not stop between two rows that are under the same lock. */
-  private void checkBands(JComponent panel) throws Exception {
-    int gaps = edt(() -> {
-      var field = view(panel).getClass().getDeclaredField("bands");
-      field.setAccessible(true);
+  /** The shade of a lock ends with the calls under it, and not at the edge of the window. */
+  private void checkShades(JComponent panel) throws Exception {
+    int overflowing = edt(() -> {
+      var view = view(panel);
+      int width = view.getPreferredSize().width;
+      int height = Math.min(view.getPreferredSize().height, 3000);
+      var image = new BufferedImage(width + 100, height, BufferedImage.TYPE_INT_RGB);
+      var g = image.createGraphics();
+      g.setClip(0, 0, width + 100, height);
+      var size = view.getSize();
+      view.setSize(width + 100, height); // or it does not paint there
+      view.paint(g);
+      view.setSize(size);
+      g.dispose();
       int count = 0;
-      Object last = null;
-      for (var band : (List<?>) field.get(view(panel))) {
-        if (last != null && (Integer) call(last, "bottom") < (Integer) call(band, "top")
-            && ((List<?>) call(last, "locks")).stream().anyMatch(((List<?>) call(band, "locks"))::contains)) {
-          count++;
-        }
-        last = band;
+      for (int y = 0; y < height; y++) {
+        if (image.getRGB(width + 50, y) != view.getBackground().getRGB()) count++;
       }
       return count;
     });
-    check("gaps in the shading of a lock", 0, gaps);
+    check("rows shaded beyond the diagram", 0, overflowing);
   }
 
   private void darkPicture(JComponent panel, String name) throws Exception {

@@ -14,6 +14,7 @@ import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -57,12 +58,15 @@ final class DiagramView extends JComponent {
   /** The line for an exit or a lock change, which have no arrow. */
   private record Note(String text, Color color, boolean exit, int x, int baseline,
       Rectangle bounds) {}
-  /** The rows that run under the same locks. */
-  private record Band(int top, int bottom, List<HeldLock> locks) {}
+  /** The calls in a row that run under a lock. */
+  private record Shade(HeldLock lock, Rectangle bounds) {}
   /** The outline of a fragment, or the divider of its later sections. */
   private record Box(Rectangle bounds, String kind, String label, boolean divider, Color color) {}
   /** The span in which a method is running. */
   private record Bar(Rectangle bounds, Color color) {}
+
+  /** How much of a lock's color is in its shade. */
+  private static final double SHADE = 0.2;
 
   private final Diagram diagram;
   private final FontMetrics metrics;
@@ -74,7 +78,9 @@ final class DiagramView extends JComponent {
   private final int[] running;
   private final List<Arrow> arrows = new ArrayList<>();
   private final List<Note> notes = new ArrayList<>();
-  private final List<Band> bands = new ArrayList<>();
+  private final List<Shade> shades = new ArrayList<>();
+  /** The shades of the locks that the last row was under. */
+  private final Map<HeldLock, Shade> held = new HashMap<>();
   private final Map<HeldLock, Color> lockColors = new LinkedHashMap<>();
   private final Map<Task, Color> taskColors = new LinkedHashMap<>();
   private final boolean contexts;
@@ -184,29 +190,24 @@ final class DiagramView extends JComponent {
         height);
     notes.add(new Note(text, color, exit, bounds.x, y + pad / 2 + metrics.getAscent(), bounds));
     y += height;
-    extendBand(bounds, context);
+    shade(bounds, context);
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
     return bounds;
   }
 
-  /** Adds a row to the band of its locks, or starts a new one if they differ. */
-  private void extendBand(Rectangle row, Context context) {
+  /** Adds a row to the shades of its locks, and starts one for a lock that the last was not under. */
+  private void shade(Rectangle row, Context context) {
     if (!contexts) return;
-    var locks = context.locks().stream().distinct().toList();
-    for (var lock : locks) lockColors.computeIfAbsent(lock, l -> LOCKS[lockColors.size() % LOCKS.length]);
-    int bottom = row.y + row.height;
-    var last = bands.isEmpty() ? null : bands.get(bands.size() - 1);
-    if (last != null && last.locks().equals(locks)) {
-      bands.set(bands.size() - 1, new Band(last.top(), bottom, locks));
-    } else {
-      if (last != null) {
-        // The space between, such as the title of a box, is under the locks that are held on
-        var common = last.locks().stream().filter(locks::contains).toList();
-        if (last.bottom() < row.y && !common.isEmpty()) {
-          bands.add(new Band(last.bottom(), row.y, common));
-        }
-      }
-      bands.add(new Band(row.y, bottom, locks));
+    held.keySet().retainAll(context.locks());
+    var bounds = new Rectangle(row);
+    bounds.grow(pad, 0); // around the bars, too
+    for (var lock : context.locks()) {
+      lockColors.computeIfAbsent(lock, l -> LOCKS[lockColors.size() % LOCKS.length]);
+      held.computeIfAbsent(lock, l -> {
+        var shade = new Shade(l, new Rectangle(bounds));
+        shades.add(shade);
+        return shade;
+      }).bounds().add(bounds);
     }
   }
 
@@ -216,18 +217,12 @@ final class DiagramView extends JComponent {
         : taskColors.computeIfAbsent(context.task(), t -> THREADS[taskColors.size() % THREADS.length]);
   }
 
-  /** The background under a y position, tinted by the locks held there. */
-  private Color backgroundAt(int position) {
-    for (var band : bands) {
-      if (position >= band.top() && position < band.bottom()) return tint(band.locks());
+  private void paintShades(Graphics2D g, Rectangle clip) {
+    for (var shade : shades) {
+      if (!shade.bounds().intersects(clip)) continue;
+      g.setColor(ColorUtil.withAlpha(lockColors.get(shade.lock()), SHADE));
+      g.fill(shade.bounds());
     }
-    return getBackground();
-  }
-
-  private Color tint(List<HeldLock> locks) {
-    var color = getBackground();
-    for (var lock : locks) color = ColorUtil.mix(color, lockColors.get(lock), 0.2);
-    return color;
   }
 
   /** What the colors stand for: each lock that is held and each task, in order of appearance. */
@@ -235,7 +230,7 @@ final class DiagramView extends JComponent {
     var legend = new LinkedHashMap<String, Color>();
     lockColors.keySet().forEach(lock -> legend.putIfAbsent(
         lock.description().substring(0, 1).toUpperCase(Locale.ROOT) + lock.description().substring(1),
-        tint(List.of(lock))));
+        ColorUtil.mix(getBackground(), lockColors.get(lock), SHADE)));
     taskColors.forEach((task, color) -> legend.put("Task " + task.number() + ": " + task.name(), color));
     return legend;
   }
@@ -278,7 +273,7 @@ final class DiagramView extends JComponent {
     int extent = self ? loop + 2 * pad + text : Math.max(Math.abs(x2 - x1), text + 2 * pad);
     var bounds = new Rectangle(left, y, extent, row);
     y += row;
-    extendBand(bounds, call.context());
+    shade(bounds, call.context());
     var color = call.marks().contains(Runs.NOT_RUN) ? LINE : threadColor(call.context());
     arrows.add(new Arrow(call, y - pad, x1, x2, bounds, color));
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
@@ -514,11 +509,11 @@ final class DiagramView extends JComponent {
   /** Paints the shape of the diagram, without text, at a scale for each direction. */
   void paintOverview(Graphics2D g, double scaleX, double scaleY) {
     int right = (int) (size.width * scaleX);
-    for (var band : bands) {
-      if (band.locks().isEmpty()) continue;
-      int top = (int) (band.top() * scaleY);
-      g.setColor(tint(band.locks()));
-      g.fillRect(0, top, right, Math.max(1, (int) (band.bottom() * scaleY) - top));
+    for (var shade : shades) {
+      var bounds = shade.bounds();
+      g.setColor(ColorUtil.withAlpha(lockColors.get(shade.lock()), SHADE));
+      g.fillRect((int) (bounds.x * scaleX), (int) (bounds.y * scaleY),
+          Math.max(1, (int) (bounds.width * scaleX)), Math.max(1, (int) (bounds.height * scaleY)));
     }
     g.setColor(ColorUtil.mix(getBackground(), LINE, 0.4));
     for (int x : columns) {
@@ -553,11 +548,7 @@ final class DiagramView extends JComponent {
     g.fill(clip);
     g.setFont(getFont());
 
-    for (var band : bands) {
-      if (band.locks().isEmpty() || band.bottom() < clip.y || band.top() > clip.y + clip.height) continue;
-      g.setColor(tint(band.locks()));
-      g.fillRect(clip.x, band.top(), clip.width, band.bottom() - band.top());
-    }
+    paintShades(g, clip);
     for (var match : matches) {
       if (!match.bounds().intersects(clip)) continue;
       g.setColor(fill(match));
@@ -677,20 +668,27 @@ final class DiagramView extends JComponent {
     var fill = fill(arrow);
     text(g, arrow.call().label(detailed), label, labelY,
         arrow.call().marks().contains(Runs.NOT_RUN) ? UIUtil.getContextHelpForeground() : UIUtil.getLabelForeground(),
-        (fill == null) ? backgroundAt(labelY) : fill);
+        fill);
   }
 
   /** Draws text over a patch of background, so that lifelines do not cross it. */
   private void text(Graphics2D g, String text, int x, int baseline, Color color) {
-    text(g, text, x, baseline, color, backgroundAt(baseline));
+    text(g, text, x, baseline, color, null);
   }
 
-  private static void text(Graphics2D g, String text, int x, int baseline, Color color,
-      Color background) {
+  /** The patch is of the given color, or of what is under the diagram if null. */
+  private void text(Graphics2D g, String text, int x, int baseline, Color color, Color fill) {
     var font = g.getFontMetrics();
-    g.setColor(background);
-    g.fillRect(x, baseline - font.getAscent(), font.stringWidth(text),
+    var patch = new Rectangle(x, baseline - font.getAscent(), font.stringWidth(text),
         font.getAscent() + font.getDescent() - 1);
+    g.setColor((fill == null) ? getBackground() : fill);
+    g.fill(patch);
+    if (fill == null) {
+      var under = (Graphics2D) g.create();
+      under.clip(patch);
+      paintShades(under, patch);
+      under.dispose();
+    }
     g.setColor(color);
     g.drawString(text, x, baseline);
   }
