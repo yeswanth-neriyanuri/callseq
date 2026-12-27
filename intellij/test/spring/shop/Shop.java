@@ -65,7 +65,10 @@ class DefaultOrders implements Orders {
 /** Has a real save in the library's part, and a method of the project's own. */
 interface OrderRepository extends CrudRepository<String, Long> { String findByName(String name); }
 
-interface Payments { void pay(); }
+interface Payments {
+  /** Takes the {@code money} &lt;now&gt;. Not later. */
+  void pay();
+}
 @Component @Primary class CardPayments implements Payments {
   @Override public void pay() { new Gateway().send(); }
 }

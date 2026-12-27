@@ -63,6 +63,7 @@ public final class TestStarter implements ApplicationStarter {
       testSpringApp();
       testLanes();
       testZoom();
+      testArguments();
       return;
     }
     testSample();
@@ -532,6 +533,43 @@ public final class TestStarter implements ApplicationStarter {
     picture(panel, "moved.png");
   }
 
+  private void testArguments() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    check("what the calls pass", true, labels(panel, true).containsAll(List.of(
+        "save(\"order\") [by Spring Data]", "first(event) [event OrderPlaced]")));
+    check("or not", true, labels(panel, false).contains("save() [by Spring Data]"));
+    var view = view(panel);
+    var at = find(view, "OrderRepository.save()");
+    var tip = edt(() -> view.getToolTipText(new MouseEvent(view, MouseEvent.MOUSE_MOVED, 0, 0, at.x,
+        at.y, 0, false)));
+    check("the tooltip has the types", "<html><b>OrderRepository.save</b>(S): S"
+        + "<br><i>in a transaction</i>", tip.replaceFirst("S \\w+\\)", "S)"));
+    var pay = find(view, "CardPayments.pay()");
+    check("and the Javadoc, which may be inherited", true, edt(() -> view.getToolTipText(
+        new MouseEvent(view, MouseEvent.MOUSE_MOVED, 0, 0, pay.x, pay.y, 0, false)))
+        .contains("(): void<br>Takes the money &lt;now&gt;.<br>"));
+    int wide = edt(() -> view(panel).getPreferredSize().width);
+    menuItem(panel, "optionsMenu", "Show Arguments");
+    check("without arguments it may be narrower", true,
+        edt(() -> view(panel).getPreferredSize().width) <= wide);
+    menuItem(panel, "optionsMenu", "Show Arguments");
+  }
+
+  private static List<String> labels(JComponent panel, boolean detailed) throws Exception {
+    return edt(() -> {
+      var arrows = view(panel).getClass().getDeclaredMethod("arrows");
+      arrows.setAccessible(true);
+      var labels = new ArrayList<String>();
+      for (var arrow : (List<?>) arrows.invoke(view(panel))) {
+        var call = call(arrow, "call");
+        var label = call.getClass().getDeclaredMethod("label", boolean.class);
+        label.setAccessible(true);
+        labels.add((String) label.invoke(call, detailed));
+      }
+      return labels;
+    });
+  }
+
   private void testZoom() throws Exception {
     var panel = show("shop.OrderController", "place");
     var scroll = field(panel, JScrollPane.class);
@@ -543,9 +581,7 @@ public final class TestStarter implements ApplicationStarter {
     check("half the size", new Dimension((full.width + 1) / 2, (full.height + 1) / 2),
         edt(() -> view(panel).getPreferredSize()));
     var half = new Point(target.x / 2 + 1, target.y / 2 + 1);
-    check("a call is found where it is drawn", "Audit.record", edt(() -> view(panel)
-        .getToolTipText(new MouseEvent(view(panel), MouseEvent.MOUSE_MOVED, 0, 0, half.x, half.y, 0,
-            false)).split(",")[0]));
+    check("a call is found where it is drawn", "Audit.record", edt(() -> nameAt(view(panel), half)));
     check("the header is as wide", (full.width + 1) / 2,
         edt(() -> scroll.getColumnHeader().getView().getPreferredSize().width));
     drag(panel, "Gateway", "OrderController", -5);
@@ -890,12 +926,21 @@ public final class TestStarter implements ApplicationStarter {
   private static Point find(JComponent view, String call) {
     for (int y = 0; y < view.getPreferredSize().height; y += 4) {
       for (int x = 0; x < view.getPreferredSize().width; x += 4) {
-        var tip = view.getToolTipText(new MouseEvent(view, MouseEvent.MOUSE_MOVED, 0, 0, x, y, 0,
-            false));
-        if (tip != null && call.equals(tip.split(",")[0].replace(" (as a task)", "") + "()")) return new Point(x, y);
+        if (call.equals(nameAt(view, new Point(x, y)) + "()")) return new Point(x, y);
       }
     }
     throw new AssertionError("Not on the diagram: " + call);
+  }
+
+  private static String nameAt(JComponent view, Point point) {
+    try {
+      var callAt = view.getClass().getDeclaredMethod("callAt", Point.class);
+      callAt.setAccessible(true);
+      var found = callAt.invoke(view, point);
+      return (found == null) ? null : call(found, "className") + "." + call(found, "methodName");
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
   }
 
   private static void click(JComponent panel, String call) {
@@ -1068,7 +1113,7 @@ public final class TestStarter implements ApplicationStarter {
           participant p0 as Caller
           participant p1 as Locks
           participant p2 as Job2
-          p0->>p1: entry()
+          p0->>p1: entry(key)
           activate p1
             p1->>p1: free()
             Note right of p1: locks lock

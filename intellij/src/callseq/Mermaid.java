@@ -10,14 +10,16 @@ final class Mermaid {
 
   private final StringBuilder out = new StringBuilder("sequenceDiagram\n");
   private final boolean contexts;
+  private final boolean detailed;
 
-  private Mermaid(boolean contexts) {
+  private Mermaid(boolean contexts, boolean detailed) {
     this.contexts = contexts;
+    this.detailed = detailed;
   }
 
-  /** Contexts is whether to include the locks and tasks. */
-  static String write(Diagram diagram, boolean contexts) {
-    var writer = new Mermaid(contexts);
+  /** Contexts is whether to include the locks and tasks, and detailed what the calls pass. */
+  static String write(Diagram diagram, boolean contexts, boolean detailed) {
+    var writer = new Mermaid(contexts, detailed);
     for (int i = 0; i < diagram.lifelines().size(); i++) {
       writer.line(1, "participant p" + i + " as " + escape(diagram.lifelines().get(i)));
     }
@@ -47,7 +49,7 @@ final class Mermaid {
   }
 
   private void write(Call call, int indent) {
-    var label = call.label();
+    var label = call.label(detailed);
     if (call.fold() == Fold.CLOSED && call.note().isEmpty()) label += " …";
     if (contexts && call.async()) label += " (task " + call.context().task().number() + ")";
     line(indent, "p" + call.from() + (call.async() ? "-)" : "->>") + "p" + call.to() + ": "

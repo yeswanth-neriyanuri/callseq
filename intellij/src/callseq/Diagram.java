@@ -32,24 +32,26 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
    * An arrow from one lifeline to another, with the calls that the method goes on to make. Marks
    * tell what a framework does about the call.
    */
-  record Call(int from, int to, String className, String methodName, String note, List<String> marks,
+  record Call(int from, int to, String className, String methodName, String arguments, String note, List<String> marks,
       boolean async,
       SmartPsiElementPointer<PsiElement> target, SmartPsiElementPointer<PsiElement> site,
       List<Implementation> implementations, String path, Fold fold,
       Context context, List<Item> body)
       implements Item {
     Call withNote(String other) {
-      return new Call(from, to, className, methodName, other, marks, async, target, site,
+      return new Call(from, to, className, methodName, arguments, other, marks, async, target, site,
           implementations, path, fold, context, body);
     }
 
     Call with(int newFrom, int newTo, boolean handedOver, List<Item> newBody) {
-      return new Call(newFrom, newTo, className, methodName, note, marks, handedOver, target, site,
+      return new Call(newFrom, newTo, className, methodName, arguments, note, marks, handedOver, target, site,
           implementations, path, fold, context, newBody);
     }
 
-    String label() {
-      return methodName + (methodName.startsWith("lambda") ? "" : "()")
+    /** Detailed is whether to tell what the call passes. */
+    String label(boolean detailed) {
+      return methodName + (methodName.startsWith("lambda") ? ""
+          : "(" + (detailed ? arguments : "") + ")")
           + (marks.isEmpty() ? "" : " [" + String.join(", ", marks) + "]")
           + (note.isEmpty() ? "" : " [" + note + "]");
     }

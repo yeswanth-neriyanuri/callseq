@@ -119,6 +119,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     controls.add(new JBLabel("Hide:"));
     controls.add(hide);
     controls.add(contexts);
+    var options = new JButton("Options");
+    options.addActionListener(e -> optionsMenu().show(options, 0, options.getHeight()));
+    controls.add(options);
     controls.add(refresh);
     var export = new JButton("Export");
     export.addActionListener(e -> {
@@ -149,6 +152,44 @@ final class DiagramPanel extends JPanel implements Disposable {
       }
     });
     scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
+  }
+
+  /** What can be turned on and off for every diagram of the project. */
+  private enum Option {
+    ARGUMENTS("Show Arguments", true);
+
+    final String label;
+    final boolean initially;
+
+    Option(String label, boolean initially) {
+      this.label = label;
+      this.initially = initially;
+    }
+  }
+
+  private boolean isOn(Option option) {
+    return PropertiesComponent.getInstance(project)
+        .getBoolean("callseq.option." + option.name(), option.initially);
+  }
+
+  private JPopupMenu optionsMenu() {
+    var menu = new JBPopupMenu();
+    for (var option : Option.values()) {
+      var item = new JCheckBoxMenuItem(option.label, isOn(option));
+      item.addActionListener(e -> {
+        PropertiesComponent.getInstance(project).setValue("callseq.option." + option.name(),
+            item.isSelected(), option.initially);
+        optionChanged(option);
+      });
+      menu.add(item);
+    }
+    return menu;
+  }
+
+  private void optionChanged(Option option) {
+    switch (option) {
+      case ARGUMENTS -> arrange(() -> {});
+    }
   }
 
   private void addZoom(JPanel controls) {
@@ -357,7 +398,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     diagram = lanes.apply(source);
     reset.setVisible(lanes.isChanged());
     var match = (view == null) ? null : view.matchPath();
-    view = new DiagramView(diagram, contexts.isSelected());
+    view = new DiagramView(diagram, contexts.isSelected(), isOn(Option.ARGUMENTS));
     view.setZoom(zoom);
     view.putClientProperty(Magnificator.CLIENT_PROPERTY_KEY,
         (Magnificator) (scale, at) -> zoom(zoom * scale, at));
@@ -465,7 +506,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private String mermaid() {
-    return Mermaid.write(diagram, contexts.isSelected());
+    return Mermaid.write(diagram, contexts.isSelected(), isOn(Option.ARGUMENTS));
   }
 
   private void copy(String text) {

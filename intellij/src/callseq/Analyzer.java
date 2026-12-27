@@ -84,7 +84,7 @@ final class Analyzer {
     for (var start : finder.starts()) {
       if (excluded.test(ownerAndName(start))) continue;
       var call = call(0, new Code(start, Map.of()), start, start, 0, false, null,
-          ownerAndName(start) + start.getTextOffset(), new Context(List.of(), null));
+          ownerAndName(start) + start.getParameterList().getText(), new Context(List.of(), null));
       if (call.body().isEmpty() && !start.equals(target)) continue;
       paths.add(finder.hasMoreCallers(start) ? call.withNote("has callers, raise levels") : call);
     }
@@ -169,7 +169,8 @@ final class Analyzer {
     }
 
     var pointers = SmartPointerManager.getInstance(project);
-    return new Call(from, to, nameOf(owner), nameOf(element), note, List.copyOf(marks), async,
+    return new Call(from, to, nameOf(owner), nameOf(element),
+        Signature.arguments(site, element, element instanceof PsiMethod && declared != null), note, List.copyOf(marks), async,
         pointers.createSmartPsiElementPointer((PsiElement) element),
         pointers.createSmartPsiElementPointer(site),
         others.stream().map(PsiMethod::getContainingClass)
@@ -309,6 +310,8 @@ final class Analyzer {
     Context context;
     /** The tryLock calls that an if statement accounts for. */
     final Set<PsiMethodCallExpression> tried = new HashSet<>();
+    /** How many calls of each name are drawn so far. */
+    final Map<String, Integer> named = new HashMap<>();
 
     BodyScanner(Code code, int self, int depth, boolean probe, String path, Context context) {
       this.code = code;
@@ -371,10 +374,11 @@ final class Analyzer {
       boolean async = handedOver || (target.element() instanceof PsiMethod method
           && spring.isAsync(method) && Spring.bypass(method, declared, site) == null);
       var callContext = async ? newTask(ownerAndName(target.element())) : context;
-      int offset = site.getTextRange().getEndOffset()
-          - code.element().getTextRange().getStartOffset();
+      var name = ownerAndName(target.element());
+      // Told apart by count rather than place, so that it outlasts changes to the code
+      int count = named.merge(name, 1, Integer::sum);
       var call = call(self, target, declared, site, depth + 1, async, mark,
-          path + "/" + offset + ":" + ownerAndName(target.element()), callContext);
+          path + "/" + name + "#" + count, callContext);
       if (leading != null && call.body().isEmpty() && call.fold() == Fold.NONE
           && !target.element().equals(goal)) {
         expanded.remove(target); // it was not drawn, so must not be called shown above

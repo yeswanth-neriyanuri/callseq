@@ -1,6 +1,7 @@
 package callseq;
 
 import callseq.Diagram.*;
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.ui.ColorUtil;
 import com.intellij.ui.JBColor;
 import com.intellij.util.ui.GraphicsUtil;
@@ -72,6 +73,7 @@ final class DiagramView extends JComponent {
   private final Map<HeldLock, Color> lockColors = new LinkedHashMap<>();
   private final Map<Task, Color> taskColors = new LinkedHashMap<>();
   private final boolean contexts;
+  private final boolean detailed;
   private final List<Box> boxes = new ArrayList<>();
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
@@ -82,8 +84,9 @@ final class DiagramView extends JComponent {
   private List<Arrow> matches = List.of();
   private Arrow current;
 
-  /** Contexts is whether to show the locks and threads. */
-  DiagramView(Diagram diagram, boolean contexts) {
+  /** Contexts is whether to show the locks and threads, and detailed what the calls pass. */
+  DiagramView(Diagram diagram, boolean contexts, boolean detailed) {
+    this.detailed = detailed;
     this.diagram = diagram;
     this.contexts = contexts;
     setFont(UIUtil.getLabelFont());
@@ -225,7 +228,7 @@ final class DiagramView extends JComponent {
 
   /** The label with its fold button, if any. */
   private int labelWidth(Call call) {
-    return metrics.stringWidth(call.label()) + (call.fold() == Fold.NONE ? 0 : button() + pad / 2);
+    return metrics.stringWidth(call.label(detailed)) + (call.fold() == Fold.NONE ? 0 : button() + pad / 2);
   }
 
   private int button() {
@@ -403,11 +406,16 @@ final class DiagramView extends JComponent {
     if (fold != null) return (fold.fold() == Fold.OPEN) ? "Collapse" : "Expand";
     var call = callAt(event.getPoint());
     if (call == null) return null;
-    var tip = call.className() + "." + call.methodName() + (call.async() ? " (as a task)" : "");
-    if (!contexts) return tip;
-    var locks = call.context().locks().stream().map(HeldLock::description).distinct().toList();
-    if (!locks.isEmpty()) tip += ", " + String.join(" and ", locks);
-    if (call.context().task() != null) tip += ", in task " + call.context().task().number();
+    var tip = "<html><b>" + call.className() + "." + call.methodName() + "</b>"
+        + ReadAction.computeBlocking(() -> Signature.describe(call.target().getElement()));
+    if (contexts) {
+      var about = new ArrayList<>(call.context().locks().stream().map(HeldLock::description)
+          .distinct().toList());
+      if (call.context().task() != null) {
+        about.add((call.async() ? "as task " : "in task ") + call.context().task().number());
+      }
+      if (!about.isEmpty()) tip += "<br><i>" + String.join(", ", about) + "</i>";
+    }
     return tip;
   }
 
@@ -580,7 +588,7 @@ final class DiagramView extends JComponent {
       label += button.width + half;
     }
     var fill = fill(arrow);
-    text(g, arrow.call().label(), label, labelY, UIUtil.getLabelForeground(),
+    text(g, arrow.call().label(detailed), label, labelY, UIUtil.getLabelForeground(),
         (fill == null) ? backgroundAt(labelY) : fill);
   }
 
