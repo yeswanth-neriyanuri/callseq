@@ -65,9 +65,37 @@ public final class TestStarter implements ApplicationStarter {
     testLocks();
     testPaths();
     testFind();
+    testExport();
     testCaffeine();
     testCaffeinePaths();
     testSpring();
+    for (var name : List.of("locks", "caffeine", "caffeine-paths", "spring")) {
+      for (var extension : List.of(".png", ".mmd")) {
+        var file = output.resolve("export-" + name + extension);
+        long deadline = System.nanoTime() + 20_000_000_000L;
+        while (System.nanoTime() < deadline
+            && !isComplete(file)) Thread.sleep(200);
+        check("exported " + file.getFileName(), true, isComplete(file));
+      }
+    }
+  }
+
+  /** Whether an export is fully written. A cut-off image fails to decode, or lacks its end marker. */
+  private static boolean isComplete(Path file) throws Exception {
+    if (!java.nio.file.Files.exists(file)) return false;
+    var bytes = java.nio.file.Files.readAllBytes(file);
+    if (file.toString().endsWith(".mmd")) return new String(bytes).matches("(?s).*\n  deactivate p\\d+\n");
+    var end = new String(bytes, Math.max(0, bytes.length - 8), Math.min(8, bytes.length),
+        java.nio.charset.StandardCharsets.ISO_8859_1);
+    if (!end.startsWith("IEND")) return false;
+    var image = ImageIO.read(file.toFile());
+    int background = image.getRGB(0, 0);
+    for (int y = image.getHeight() / 2; y < image.getHeight(); y++) {
+      for (int x = 0; x < image.getWidth(); x++) {
+        if (image.getRGB(x, y) != background) return true;
+      }
+    }
+    return false;
   }
 
   /** A windowless IDE ignores declared tool windows, so the declared one is registered here. */
@@ -640,6 +668,7 @@ public final class TestStarter implements ApplicationStarter {
       g.translate(0, header.getHeight());
       view.paint(g);
       ImageIO.write(image, "png", new File(output.toFile(), name));
+      export(panel, name.replace(".png", ""));
 
       panel.setSize(1100, 400);
       layout(panel);
@@ -647,6 +676,57 @@ public final class TestStarter implements ApplicationStarter {
       panel.paint(whole.createGraphics());
       return ImageIO.write(whole, "png", new File(output.toFile(), "panel-" + name));
     });
+  }
+
+  /** Writes both formats, as the save dialogs would. */
+  private void export(JComponent panel, String name) throws Exception {
+    for (var format : List.of("Png", "Mermaid")) {
+      var write = panel.getClass().getDeclaredMethod("write" + format, Path.class);
+      write.setAccessible(true);
+      write.invoke(panel, output.resolve("export-" + name + (format.equals("Png") ? ".png" : ".mmd")));
+    }
+  }
+
+  private void testExport() throws Exception {
+    var panel = show("Locks", "entry");
+    edt(() -> {
+      var build = panel.getClass().getDeclaredMethod("exportMenu");
+      build.setAccessible(true);
+      for (var item : ((JPopupMenu) build.invoke(panel)).getComponents()) {
+        if (item instanceof JMenuItem copy && copy.getText().equals("Copy as Markdown")) copy.doClick(0);
+      }
+      return null;
+    });
+    String copied = com.intellij.openapi.ide.CopyPasteManager.getInstance()
+        .getContents(java.awt.datatransfer.DataFlavor.stringFlavor);
+    var expected = """
+        ```mermaid
+        sequenceDiagram
+          participant p0 as Caller
+          participant p1 as Locks
+          participant p2 as Job2
+          p0->>p1: entry()
+          activate p1
+            p1->>p1: free()
+            Note right of p1: locks lock
+            p1->>p1: held()
+            p1-)p2: run() (task 1)
+            activate p2
+              p2->>p1: inTask()
+              Note right of p2: locks lock
+              p2->>p1: held()
+              Note right of p2: unlocks lock
+            deactivate p2
+            opt when the task is run
+              p1->>p1: inTask()
+            end
+            Note right of p1: unlocks lock
+            p1->>p1: free()
+            alt lock.tryLock()
+        """;
+    check("copied Markdown", expected, copied.substring(0, Math.min(expected.length(), copied.length())));
+    check("the Markdown block is closed", true, copied.endsWith("deactivate p1\n```\n"));
+    await(panel, "Copied.");
   }
 
   private static void layout(Container container) {

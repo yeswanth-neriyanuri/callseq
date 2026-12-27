@@ -9,6 +9,7 @@ import com.intellij.util.ui.UIUtil;
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -40,6 +41,11 @@ final class DiagramView extends JComponent {
     new JBColor(new Color(0xE0653A), new Color(0xE08F6E)),
     new JBColor(new Color(0x7A8F12), new Color(0xA9BC4F)),
   };
+
+  /** Some 240 MB while the image is written. */
+  private static final double MAX_PIXELS = 80_000_000;
+  /** Below this the text is too small to read. */
+  private static final double MIN_SCALE = 0.6;
 
   /** An arrow's row. */
   record Arrow(Call call, int y, int x1, int x2, Rectangle bounds) {}
@@ -577,6 +583,53 @@ final class DiagramView extends JComponent {
     header.addMouseListener(mouse);
     header.addMouseMotionListener(mouse);
     return header;
+  }
+
+  /**
+   * Paints the whole diagram, with a title and the legend, at twice its size or as near to that as
+   * fits in memory. Returns null if that would be too small to read.
+   */
+  BufferedImage image(String title) {
+    var header = header(name -> {});
+    header.setSize(header.getPreferredSize());
+    int line = metrics.getHeight() + pad;
+    var legend = legend();
+    int top = 2 * pad + line * (1 + legend.size());
+    int fullWidth = Math.max(size.width, 2 * pad + metrics.stringWidth(title));
+    for (var name : legend.keySet()) {
+      fullWidth = Math.max(fullWidth, 5 * pad + metrics.stringWidth(name));
+    }
+    int fullHeight = top + header.getHeight() + size.height;
+    double scale = Math.min(2, Math.sqrt(MAX_PIXELS / fullWidth / fullHeight));
+    if (scale < MIN_SCALE) return null;
+
+    var image = new BufferedImage((int) (fullWidth * scale), (int) (fullHeight * scale),
+        BufferedImage.TYPE_3BYTE_BGR);
+    var g = image.createGraphics();
+    GraphicsUtil.setupAAPainting(g);
+    g.scale(scale, scale);
+    g.setColor(getBackground());
+    g.fillRect(0, 0, fullWidth, fullHeight);
+    g.setFont(getFont().deriveFont(Font.BOLD));
+    g.setColor(UIUtil.getLabelForeground());
+    int y = pad + metrics.getAscent();
+    g.drawString(title, pad, y);
+    g.setFont(getFont());
+    for (var entry : legend.entrySet()) {
+      y += line;
+      g.setColor(entry.getValue());
+      g.fillRect(pad, y - metrics.getAscent(), metrics.getAscent(), metrics.getAscent());
+      g.setColor(UIUtil.getLabelForeground());
+      g.drawString(entry.getKey(), 2 * pad + metrics.getAscent(), y);
+    }
+    g.translate(0, top);
+    header.paint(g);
+    g.translate(0, header.getHeight());
+    g.setClip(0, 0, fullWidth, size.height);
+    hovered = null;
+    paintComponent(g);
+    g.dispose();
+    return image;
   }
 
   /** The lifeline whose name is at an x position in the header, or -1. The first is the caller. */

@@ -8,23 +8,34 @@ import com.intellij.openapi.actionSystem.ActionManager;
 import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.fileChooser.FileChooserFactory;
+import com.intellij.openapi.fileChooser.FileSaverDescriptor;
+import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.JBPopupMenu;
+import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.psi.*;
 import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.InplaceButton;
 import com.intellij.ui.components.*;
+import com.intellij.util.ThrowableRunnable;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.util.ui.ColorIcon;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.WrapLayout;
 import java.awt.*;
+import java.awt.datatransfer.StringSelection;
 import java.awt.event.*;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.*;
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 
@@ -39,6 +50,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final Project project;
   private final SmartPsiElementPointer<PsiMethod> start;
   private final boolean callers;
+  private final String title;
   private final Set<String> chosen = new LinkedHashSet<>();
   private final Map<String, Boolean> folds = new HashMap<>();
   private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
@@ -50,11 +62,13 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JPanel legend = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
   private final JBScrollPane scroll = new JBScrollPane();
   private DiagramView view;
+  private Diagram diagram;
 
   /** Callers is whether to show the paths to the method, instead of the calls that it makes. */
-  DiagramPanel(Project project, PsiMethod method, boolean callers) {
+  DiagramPanel(Project project, PsiMethod method, boolean callers, String title) {
     super(new BorderLayout());
     this.callers = callers;
+    this.title = title;
     if (callers) depth.setValue(DEFAULT_LEVELS);
     this.project = project;
     this.start = SmartPointerManager.createPointer(method);
@@ -81,6 +95,11 @@ final class DiagramPanel extends JPanel implements Disposable {
     controls.add(hide);
     controls.add(contexts);
     controls.add(refresh);
+    var export = new JButton("Export");
+    export.addActionListener(e -> {
+      if (view != null) exportMenu().show(export, 0, export.getHeight());
+    });
+    controls.add(export);
     controls.add(new JBLabel("Find:"));
     controls.add(find);
     controls.add(new InplaceButton("Previous match (Shift+Enter)",
@@ -193,6 +212,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   private void show(Diagram diagram) {
+    this.diagram = diagram;
     var match = (view == null) ? null : view.matchPath();
     view = new DiagramView(diagram, contexts.isSelected());
     showLegend();
@@ -238,6 +258,70 @@ final class DiagramPanel extends JPanel implements Disposable {
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
+  }
+
+  private JPopupMenu exportMenu() {
+    var menu = new JBPopupMenu();
+    item(menu, "Save as PNG…", () -> save("png", this::writePng));
+    menu.addSeparator();
+    item(menu, "Copy as Mermaid", () -> copy(mermaid()));
+    item(menu, "Copy as Markdown", () -> copy("```mermaid\n" + mermaid() + "```\n"));
+    item(menu, "Save as Mermaid…", () -> save("mmd", this::writeMermaid));
+    return menu;
+  }
+
+  private String mermaid() {
+    return Mermaid.write(diagram, contexts.isSelected());
+  }
+
+  private void copy(String text) {
+    CopyPasteManager.getInstance().setContents(new StringSelection(text));
+    status.setText("Copied." + sizeWarning(text));
+  }
+
+  private static String sizeWarning(String mermaid) {
+    return (mermaid.length() <= Mermaid.MAX_LENGTH) ? ""
+        : " It is over Mermaid's usual size limit, so many sites will not draw it.";
+  }
+
+  private void save(String extension, Consumer<Path> writer) {
+    var descriptor = new FileSaverDescriptor("Export Diagram", "", extension);
+    var name = title.replaceAll("[^\\w.]+", "-") + "." + extension;
+    var chosen = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
+        .save(name);
+    if (chosen != null) writer.accept(chosen.getFile().toPath());
+  }
+
+  private void writePng(Path file) {
+    var image = view.image(title);
+    if (image == null) {
+      status.setText("Too large for an image. Collapse some calls, or export as Mermaid.");
+      return;
+    }
+    write(file, "", () -> {
+      if (!ImageIO.write(image, "png", file.toFile())) throw new IOException("no PNG writer");
+    });
+  }
+
+  private void writeMermaid(Path file) {
+    var text = mermaid();
+    write(file, sizeWarning(text), () -> Files.writeString(file, text));
+  }
+
+  private void write(Path file, String warning, ThrowableRunnable<IOException> action) {
+    status.setText("Saving…");
+    AppExecutorUtil.getAppExecutorService().execute(() -> {
+      String result;
+      try {
+        action.run();
+        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file);
+        result = "Saved " + file + "." + warning;
+      } catch (IOException e) {
+        result = "Could not save " + file + ": " + e.getMessage();
+      }
+      var message = result;
+      SwingUtilities.invokeLater(() -> status.setText(message));
+    });
   }
 
   private void showLegend() {
