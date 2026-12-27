@@ -43,6 +43,11 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
           implementations, path, fold, context, body);
     }
 
+    Call with(int newFrom, int newTo, boolean handedOver, List<Item> newBody) {
+      return new Call(newFrom, newTo, className, methodName, note, marks, handedOver, target, site,
+          implementations, path, fold, context, newBody);
+    }
+
     String label() {
       return methodName + (methodName.startsWith("lambda") ? "" : "()")
           + (marks.isEmpty() ? "" : " [" + String.join(", ", marks) + "]")

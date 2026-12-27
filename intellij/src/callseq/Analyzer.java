@@ -206,7 +206,8 @@ final class Analyzer {
         context.task());
   }
 
-  private static List<Item> prune(List<Item> items) {
+  /** Drops what there is no use in showing without the calls that it is about. */
+  static List<Item> prune(List<Item> items) {
     var used = new HashSet<String>();
     collectLocks(items, used);
     return prune(items, false, false, used);

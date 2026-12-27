@@ -61,7 +61,11 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JBCheckBox contexts = new JBCheckBox("Locks and threads");
   private final JPanel legend = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(12), JBUI.scale(2)));
   private final JBScrollPane scroll = new JBScrollPane();
+  private final Lanes lanes = new Lanes();
+  private final JButton reset = new JButton("Reset Columns");
   private DiagramView view;
+  /** As analyzed, and with the lanes as the user wants them. */
+  private Diagram source;
   private Diagram diagram;
 
   /** Callers is whether to show the paths to the method, instead of the calls that it makes. */
@@ -100,6 +104,9 @@ final class DiagramPanel extends JPanel implements Disposable {
       if (view != null) exportMenu().show(export, 0, export.getHeight());
     });
     controls.add(export);
+    reset.addActionListener(e -> arrange(lanes::reset));
+    reset.setVisible(false);
+    controls.add(reset);
     controls.add(new JBLabel("Find:"));
     controls.add(find);
     controls.add(new InplaceButton("Previous match (Shift+Enter)",
@@ -211,8 +218,16 @@ final class DiagramPanel extends JPanel implements Disposable {
         });
   }
 
-  private void show(Diagram diagram) {
-    this.diagram = diagram;
+  /** Changes the lanes, for which the code need not be read again. */
+  private void arrange(Runnable change) {
+    change.run();
+    if (source != null) show(source);
+  }
+
+  private void show(Diagram analyzed) {
+    source = analyzed;
+    diagram = lanes.apply(source);
+    reset.setVisible(lanes.isChanged());
     var match = (view == null) ? null : view.matchPath();
     view = new DiagramView(diagram, contexts.isSelected());
     showLegend();
@@ -243,21 +258,67 @@ final class DiagramPanel extends JPanel implements Disposable {
     // Keep the place when a control changes
     var position = scroll.getViewport().getViewPosition();
     scroll.setViewportView(view);
-    scroll.setColumnHeaderView(view.header(name -> find.setText(name + ".")));
+    scroll.setColumnHeaderView(view.header(new DiagramView.HeaderActions() {
+      @Override public void click(String name) {
+        find.setText(name + ".");
+      }
+      @Override public void move(String name, String before) {
+        arrange(() -> lanes.move(source, name, before));
+      }
+      @Override public void popup(String name, MouseEvent event) {
+        var menu = laneMenu(name);
+        if (menu.getComponentCount() > 0) menu.show(event.getComponent(), event.getX(), event.getY());
+      }
+    }));
     scroll.getViewport().setViewPosition(position);
     find(match);
 
-    var text = diagram.calls() + " calls, " + (diagram.lifelines().size() - 1) + " classes";
+    boolean fewer = diagram.lifelines().size() < source.lifelines().size()
+        || diagram.calls() < source.calls();
+    var text = diagram.calls() + (fewer ? " of " + source.calls() : "") + " calls, "
+        + (diagram.lifelines().size() - 1)
+        + (fewer ? " of " + (source.lifelines().size() - 1) : "") + " classes";
     if (callers) {
-      text = diagram.items().isEmpty() ? "Every path to this is left out by Hide"
-          : (diagram.calls() <= 1) ? "Nothing in the project was found to call this"
-          : diagram.items().size() + " starting points, " + text;
+      text = source.items().isEmpty() ? "Every path to this is left out by Hide"
+          : (source.calls() <= 1) ? "Nothing in the project was found to call this"
+          : source.items().size() + " starting points, " + text;
     }
     if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
     if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (callers ? "levels" : "depth") + ")";
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
+  }
+
+  /** The menu of a class name, or of the space beside them if null. */
+  JPopupMenu laneMenu(String name) {
+    var menu = new JBPopupMenu();
+    if (name != null) {
+      if (!name.equals(lanes.focus())) {
+        item(menu, "Focus on " + name, () -> arrange(() -> lanes.focus(name)));
+      }
+      item(menu, "Hide " + name + ", Keep What It Calls", () -> arrange(() -> lanes.hide(name)));
+      var names = diagram.lifelines();
+      int lane = names.indexOf(name);
+      if (lane > 1) {
+        item(menu, "Move Left", () -> arrange(() -> lanes.move(source, name, names.get(lane - 1))));
+      }
+      if (lane < names.size() - 1) {
+        // Not past the hidden ones that may follow, which would seem to do nothing
+        item(menu, "Move Right",
+            () -> arrange(() -> lanes.move(source, names.get(lane + 1), name)));
+      }
+    }
+    if (lanes.focus() != null || !lanes.hidden().isEmpty()) {
+      if (menu.getComponentCount() > 0) menu.addSeparator();
+      if (lanes.focus() != null) {
+        item(menu, "Stop Focusing on " + lanes.focus(), () -> arrange(() -> lanes.focus(null)));
+      }
+      for (var other : lanes.hidden()) {
+        item(menu, "Show " + other, () -> arrange(() -> lanes.unhide(other)));
+      }
+    }
+    return menu;
   }
 
   private JPopupMenu exportMenu() {

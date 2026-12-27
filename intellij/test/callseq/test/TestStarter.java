@@ -61,6 +61,7 @@ public final class TestStarter implements ApplicationStarter {
     registerToolWindow();
     if (app) {
       testSpringApp();
+      testLanes();
       return;
     }
     testSample();
@@ -352,7 +353,7 @@ public final class TestStarter implements ApplicationStarter {
       for (int x = 0; x < header.getPreferredSize().width; x++) {
         var at = new MouseEvent(header, MouseEvent.MOUSE_CLICKED, 0, 0, x, 10, 1, false,
             MouseEvent.BUTTON1);
-        if ("Highlight the calls to Task".equals(header.getToolTipText(at))) {
+        if (String.valueOf(header.getToolTipText(at)).startsWith("Highlight the calls to Task.")) {
           header.dispatchEvent(at);
           return null;
         }
@@ -469,6 +470,144 @@ public final class TestStarter implements ApplicationStarter {
     has(report, "Reports.nightly() [@Scheduled]\nopt when the lambda is run\n"
         + "Gateway.send() {transaction}\n");
     has(report, "Mail.send() - [@Async ignored: not a bean]\n");
+  }
+
+  private void testLanes() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    var all = arrows(panel);
+    var before = status(panel);
+
+    laneMenu(panel, "CardPayments", "Hide CardPayments, Keep What It Calls");
+    var expected = new ArrayList<String>(all);
+    expected.remove("DefaultOrders -> CardPayments.pay()");
+    expected.remove("DefaultOrders -> CardPayments.pay()");
+    expected.set(expected.indexOf("CardPayments -> Gateway.send()"), "DefaultOrders -> Gateway.send()");
+    check("a hidden class's calls are its caller's", expected, arrows(panel));
+    check("the status tells what is left", "30 of 32 calls, 11 of 12 classes", status(panel));
+    laneMenu(panel, "Mail", "Hide Mail, Keep What It Calls");
+    has(panel, "Gateway.send() async task 1\n");
+    laneMenu(panel, "Audit", "Hide Audit, Keep What It Calls");
+    has(panel, "begins new transaction\nGateway.send() {new transaction}\nends new transaction\n");
+    edt(() -> { field(panel, JSpinner.class).setValue(5); return null; });
+    await(panel, "OrderController.place()");
+    Thread.sleep(500);
+    check("hidden classes stay hidden", false, lifelines(panel).contains("CardPayments"));
+    picture(panel, "hidden.png");
+    laneMenu(panel, null, "Show CardPayments");
+    check("a class can be shown again", true, lifelines(panel).contains("CardPayments"));
+
+    press(panel, "Reset Columns");
+    check("reset brings back every call", all, arrows(panel));
+    check("and the status", before, status(panel));
+
+    laneMenu(panel, "Audit", "Focus on Audit");
+    check("focus keeps the calls to and from a class", List.of("DefaultOrders -> Audit.record()",
+        "Audit -> Gateway.send()", "DefaultOrders -> Audit.outside()", "Audit -> Gateway.send()"),
+        arrows(panel));
+    check("and the classes in them", List.of("Caller", "DefaultOrders", "Gateway", "Audit"),
+        lifelines(panel));
+    has(panel, "begins new transaction\nGateway.send() {new transaction}\nends new transaction\n");
+    picture(panel, "focus.png");
+    laneMenu(panel, "Audit", "Stop Focusing on Audit");
+    check("focus ends", all, arrows(panel));
+
+    drag(panel, "Gateway", "OrderController", -5);
+    check("dragged to the front", List.of("Caller", "Gateway", "OrderController", "DefaultOrders",
+        "CardPayments"), lifelines(panel).subList(0, 5));
+    check("moving changes no call", all, arrows(panel));
+    drag(panel, "Gateway", "OldListener", 5);
+    check("dragged to the end", "Gateway", lifelines(panel).get(lifelines(panel).size() - 1));
+    drag(panel, "Gateway", "OldListener", 5);
+    check("dropped where it was", "Gateway", lifelines(panel).get(lifelines(panel).size() - 1));
+    laneMenu(panel, "Gateway", "Move Left");
+    check("moved left", "OldListener", lifelines(panel).get(lifelines(panel).size() - 1));
+    laneMenu(panel, "Gateway", "Move Right");
+    check("moved right", "Gateway", lifelines(panel).get(lifelines(panel).size() - 1));
+    picture(panel, "moved.png");
+  }
+
+  private static List<?> lifelines(JComponent panel) throws Exception {
+    return edt(() -> (List<?>) call(diagram(panel), "lifelines"));
+  }
+
+  private static Object diagram(JComponent panel) throws Exception {
+    var diagram = view(panel).getClass().getDeclaredField("diagram");
+    diagram.setAccessible(true);
+    return diagram.get(view(panel));
+  }
+
+  /** Each call in order, with the lifelines that its arrow is drawn between. */
+  private static List<String> arrows(JComponent panel) throws Exception {
+    return edt(() -> {
+      var names = (List<?>) call(diagram(panel), "lifelines");
+      var arrows = view(panel).getClass().getDeclaredMethod("arrows");
+      arrows.setAccessible(true);
+      var lines = new ArrayList<String>();
+      for (var arrow : (List<?>) arrows.invoke(view(panel))) {
+        var call = call(arrow, "call");
+        lines.add(names.get((Integer) call(call, "from")) + " -> "
+            + names.get((Integer) call(call, "to")) + "." + call(call, "methodName") + "()");
+      }
+      return lines;
+    });
+  }
+
+  private static void laneMenu(JComponent panel, String lane, String item) throws Exception {
+    edt(() -> {
+      var build = panel.getClass().getDeclaredMethod("laneMenu", String.class);
+      build.setAccessible(true);
+      Arrays.stream(((Container) build.invoke(panel, lane)).getComponents())
+          .filter(JMenuItem.class::isInstance).map(JMenuItem.class::cast)
+          .filter(i -> i.getText().equals(item)).findFirst()
+          .orElseThrow(() -> new AssertionError("No menu item " + item)).doClick(0);
+      return null;
+    });
+  }
+
+  private static void press(JComponent panel, String button) throws Exception {
+    edt(() -> {
+      for (var child : findBox(panel).getParent().getComponents()) {
+        if (child instanceof JButton b && b.getText().equals(button) && b.isVisible()) {
+          b.doClick(0);
+          return null;
+        }
+      }
+      throw new AssertionError("No button " + button);
+    });
+  }
+
+  /** Drags a class name to some way beside the middle of another. */
+  private static void drag(JComponent panel, String lane, String to, int offset) throws Exception {
+    edt(() -> {
+      var header = (JComponent) field(panel, JScrollPane.class).getColumnHeader().getView();
+      header.setSize(header.getPreferredSize());
+      int from = middle(header, lane);
+      int target = middle(header, to) + offset;
+      for (var step : new int[][] {{MouseEvent.MOUSE_PRESSED, from}, {MouseEvent.MOUSE_DRAGGED,
+          (from + target) / 2}, {MouseEvent.MOUSE_DRAGGED, target}, {MouseEvent.MOUSE_RELEASED, target}}) {
+        header.dispatchEvent(new MouseEvent(header, step[0], 0, InputEvent.BUTTON1_DOWN_MASK,
+            step[1], 10, 1, false, MouseEvent.BUTTON1));
+        if (step[0] == MouseEvent.MOUSE_DRAGGED) {
+          header.paint(new BufferedImage(header.getWidth(), header.getHeight(),
+              BufferedImage.TYPE_INT_RGB).createGraphics());
+        }
+      }
+      return null;
+    });
+  }
+
+  private static int middle(JComponent header, String lane) {
+    int first = -1;
+    int last = -1;
+    for (int x = 0; x < header.getWidth(); x++) {
+      var tip = header.getToolTipText(new MouseEvent(header, MouseEvent.MOUSE_MOVED, 0, 0, x, 10, 0,
+          false));
+      if (tip == null || !tip.startsWith("Highlight the calls to " + lane + ".")) continue;
+      if (first < 0) first = x;
+      last = x;
+    }
+    if (first < 0) throw new AssertionError("No header for " + lane);
+    return (first + last) / 2;
   }
 
   private void testSpring() throws Exception {

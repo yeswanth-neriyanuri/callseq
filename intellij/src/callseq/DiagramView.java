@@ -16,7 +16,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.function.Consumer;
 import javax.swing.*;
 
 /** Paints a diagram. The layout is computed once, so painting only visits the visible rows. */
@@ -536,12 +535,24 @@ final class DiagramView extends JComponent {
     g.drawString(text, x, baseline);
   }
 
-  /** The class names, which stay in place while the diagram scrolls down, and can be clicked. */
-  JComponent header(Consumer<String> onClick) {
+  /** What the user does with the class names. A name is null beside them, or on the caller. */
+  interface HeaderActions {
+    void click(String name);
+
+    /** Puts a class before another, or last if that is null. */
+    void move(String name, String before);
+
+    void popup(String name, MouseEvent event);
+  }
+
+  /** The class names, which stay in place while the diagram scrolls down. */
+  JComponent header(HeaderActions actions) {
+    var drag = new HeaderDrag();
     var header = new JComponent() {
       @Override public String getToolTipText(MouseEvent event) {
         int lane = laneAt(event.getX());
-        return (lane <= 0) ? null : "Highlight the calls to " + diagram.lifelines().get(lane);
+        return (lane <= 0) ? null : "Highlight the calls to " + diagram.lifelines().get(lane)
+            + ". Drag to move it, right-click to focus on it or hide it.";
       }
 
       @Override public Dimension getPreferredSize() {
@@ -559,13 +570,20 @@ final class DiagramView extends JComponent {
           int text = metrics.stringWidth(name);
           var box = new Rectangle(columns[i] - text / 2 - pad, pad / 2,
               text + 2 * pad, metrics.getHeight() + pad);
-          g.setColor(BAR);
+          g.setColor(i == drag.lane && drag.moving ? HOVER : BAR);
           g.fill(box);
           g.setColor(LINE);
           g.draw(box);
           g.drawLine(columns[i], box.y + box.height, columns[i], getHeight());
           g.setColor(UIUtil.getLabelForeground());
           g.drawString(name, columns[i] - text / 2, box.y + pad / 2 + metrics.getAscent());
+        }
+        if (drag.moving) {
+          int x = (drag.target == columns.length) ? columns[columns.length - 1]
+              + metrics.stringWidth(lastName()) / 2 + 2 * pad
+              : (columns[drag.target - 1] + columns[drag.target]) / 2;
+          g.setColor(ARROW);
+          g.fillRect(x - 1, 0, JBUI.scale(3), getHeight());
         }
         g.dispose();
       }
@@ -578,8 +596,44 @@ final class DiagramView extends JComponent {
             laneAt(e.getX()) > 0 ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
       }
       @Override public void mouseClicked(MouseEvent e) {
+        // On a Mac, a click with Control held is a right click
+        if (nameAt(e) != null && SwingUtilities.isLeftMouseButton(e) && !e.isControlDown()) {
+          actions.click(nameAt(e));
+        }
+      }
+      @Override public void mousePressed(MouseEvent e) {
+        if (e.isPopupTrigger()) {
+          actions.popup(nameAt(e), e);
+        } else if (SwingUtilities.isLeftMouseButton(e)) {
+          drag.lane = Math.max(0, laneAt(e.getX()));
+          drag.start = e.getX();
+        }
+      }
+      @Override public void mouseDragged(MouseEvent e) {
+        if (drag.lane == 0 || (!drag.moving && Math.abs(e.getX() - drag.start) < pad)) return;
+        drag.moving = true;
+        drag.target = 1;
+        while (drag.target < columns.length && columns[drag.target] < e.getX()) drag.target++;
+        // The header follows the diagram when that scrolls
+        scrollRectToVisible(new Rectangle(e.getX() - 2 * pad, getVisibleRect().y, 4 * pad, 1));
+        header.repaint();
+      }
+      @Override public void mouseReleased(MouseEvent e) {
+        int lane = drag.lane;
+        boolean moved = drag.moving && drag.target != lane && drag.target != lane + 1;
+        drag.lane = 0;
+        drag.moving = false;
+        header.repaint();
+        if (e.isPopupTrigger()) {
+          actions.popup(nameAt(e), e);
+        } else if (moved) {
+          var names = diagram.lifelines();
+          actions.move(names.get(lane), (drag.target == names.size()) ? null : names.get(drag.target));
+        }
+      }
+      private String nameAt(MouseEvent e) {
         int lane = laneAt(e.getX());
-        if (lane > 0) onClick.accept(diagram.lifelines().get(lane));
+        return (lane <= 0) ? null : diagram.lifelines().get(lane);
       }
     };
     header.addMouseListener(mouse);
@@ -587,12 +641,20 @@ final class DiagramView extends JComponent {
     return header;
   }
 
+  /** The class name being dragged, and the lifeline that it would be put before. */
+  private static final class HeaderDrag {
+    int lane;
+    int start;
+    int target;
+    boolean moving;
+  }
+
   /**
    * Paints the whole diagram, with a title and the legend, at twice its size or as near to that as
    * fits in memory. Returns null if that would be too small to read.
    */
   BufferedImage image(String title) {
-    var header = header(name -> {});
+    var header = header(null);
     header.setSize(header.getPreferredSize());
     int line = metrics.getHeight() + pad;
     var legend = legend();
