@@ -283,8 +283,9 @@ final class DiagramPanel extends JPanel implements Disposable {
   private void showPreview() {
     if (split.getSecondComponent() == null || view.selected() == null) return;
     var target = view.selected().target();
+    var file = ReadAction.computeBlocking(() -> fileOf(target));
     var range = ReadAction.computeBlocking(() -> rangeOf(target));
-    if (range != null) preview.show(target.getVirtualFile(), range.getStartOffset());
+    if (file != null && range != null) preview.show(file, range.getStartOffset());
   }
 
   /** The keys that work while the diagram has the focus, as in a tree. */

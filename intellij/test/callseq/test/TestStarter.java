@@ -608,6 +608,18 @@ public final class TestStarter implements ApplicationStarter {
         """, lines.split("\n", 2)[1]);
     edt(() -> { click(panel, "Ledger.flush()"); return null; });
     check("the old code opens", "flush", wordAtCaret());
+    menuItem(panel, "optionsMenu", "Preview the Selected Call's Code (Space)");
+    edt(() -> { click(panel, "Desk.stamp()"); return null; });
+    check("also of a file that is still there", "stamp", wordAtCaret());
+    check("the preview shows it too", true, edt(() -> {
+      var field = panel.getClass().getDeclaredField("preview");
+      field.setAccessible(true);
+      var editor = field.get(panel).getClass().getDeclaredField("editor");
+      editor.setAccessible(true);
+      var shown = (com.intellij.openapi.editor.Editor) editor.get(field.get(panel));
+      return shown.getDocument().getText().substring(shown.getCaretModel().getOffset()).startsWith("stamp");
+    }));
+    menuItem(panel, "optionsMenu", "Preview the Selected Call's Code (Space)");
     menuItem(panel, "compareMenu", "With the Last Commit");
     await(panel, "compared with HEAD");
     has(panel, "Cash.pay()");
