@@ -36,6 +36,7 @@ final class Mermaid {
           if (contexts) note(change.lane(), change.text(), indent);
         }
         case FieldUse use -> note(use.lane(), use.text(), indent);
+        case Remark remark -> note(remark.lane(), remark.text(), indent);
         case Fragment fragment -> {
           for (int i = 0; i < fragment.sections().size(); i++) {
             var section = fragment.sections().get(i);

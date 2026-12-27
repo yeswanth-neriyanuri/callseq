@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>callseq</id>
   <name>Call Sequence</name>
-  <version>0.16.0</version>
+  <version>0.17.0</version>
   <vendor>Yeshwanth Neriyanuri</vendor>
   <description><![CDATA[
     Draws a sequence diagram of everything a Java or Kotlin method calls, to any depth.
@@ -31,6 +31,11 @@
       <add-to-group group-id="EditorPopupMenu" anchor="last"/>
       <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
       <add-to-group group-id="StructureViewPopupMenu" anchor="last"/>
+    </action>
+    <action id="callseq.OpenSaved" class="callseq.OpenSavedAction" text="Open Saved Call Sequence…"
+        description="Open a call sequence that was saved in this project"
+        icon="AllIcons.Hierarchy.Subtypes">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
     </action>
   </actions>
 </idea-plugin>

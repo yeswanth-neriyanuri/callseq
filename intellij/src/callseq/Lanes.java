@@ -42,6 +42,16 @@ final class Lanes {
     order = List.of();
   }
 
+  List<String> order() {
+    return order;
+  }
+
+  void restore(Collection<String> hidden, String focus, List<String> order) {
+    this.hidden.addAll(hidden);
+    this.focus = focus;
+    this.order = List.copyOf(order);
+  }
+
   Set<String> hidden() {
     return Collections.unmodifiableSet(hidden);
   }
@@ -97,6 +107,7 @@ final class Lanes {
         case Exit exit -> used.add(exit.lane());
         case LockChange change -> used.add(change.lane());
         case FieldUse use -> used.add(use.lane());
+        case Remark remark -> used.add(remark.lane());
         case Fragment fragment -> {
           for (var section : fragment.sections()) calls += collect(section.items(), used);
         }
@@ -114,6 +125,7 @@ final class Lanes {
       case LockChange change -> new LockChange(lanes.indexOf(change.lane()), change.lock(),
           change.taken(), change.context());
       case FieldUse use -> new FieldUse(lanes.indexOf(use.lane()), use.accesses(), use.context());
+      case Remark remark -> remark; // added after this
       case Fragment fragment -> new Fragment(fragment.kind(), fragment.sections().stream()
           .map(s -> new Section(s.label(), renumber(s.items(), lanes))).toList());
     }).toList();
@@ -165,6 +177,7 @@ final class Lanes {
           case Exit exit -> {
             if (!lifted) kept.add(exit);
           }
+          case Remark remark -> kept.add(remark);
           case FieldUse use -> {
             if (!lifted) kept.add(use);
           }

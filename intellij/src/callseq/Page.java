@@ -19,7 +19,13 @@ final class Page {
   final Set<String> chosen = new LinkedHashSet<>();
   final Map<String, Boolean> folds = new HashMap<>();
   final Lanes lanes = new Lanes();
+  /** What the user noted about calls, by their path. */
+  final Map<String, String> notes = new HashMap<>();
   int depth;
+  /** The name that it is saved by, or null. */
+  String savedAs;
+  /** What it was saved with as hidden, or null to leave that as it is. */
+  String hide;
   /** The path of the selected call, or null. */
   String selected;
   /** Where to scroll to once it is drawn, or null to stay. */

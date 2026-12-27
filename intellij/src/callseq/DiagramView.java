@@ -31,6 +31,7 @@ final class DiagramView extends JComponent {
 
   private static final Color STOP = new JBColor(new Color(0xB3372F), new Color(0xDB7A73));
 
+  private static final Color REMARK = new JBColor(new Color(0x00797B), new Color(0x52B8BA));
   private static final Color FIELD = new JBColor(new Color(0x8A5A00), new Color(0xC9A26D));
 
   private static final Color[] THREADS = {
@@ -145,6 +146,7 @@ final class DiagramView extends JComponent {
         case Exit exit -> {} // may cross the lifelines
         case LockChange change -> {}
         case FieldUse use -> {}
+        case Remark remark -> {}
       }
     }
   }
@@ -161,6 +163,7 @@ final class DiagramView extends JComponent {
         case LockChange change -> layoutNote(change.text(), UIUtil.getContextHelpForeground(),
             false, change.lane(), change.context());
         case FieldUse use -> layoutNote(use.text(), FIELD, false, use.lane(), use.context());
+        case Remark remark -> layoutNote(remark.text(), REMARK, false, remark.lane(), remark.context());
       };
       extent = (extent == null) ? bounds : extent.union(bounds);
     }
@@ -799,38 +802,54 @@ final class DiagramView extends JComponent {
    * fits in memory. Returns null if that would be too small to read.
    */
   BufferedImage image(String title) {
+    var full = titledSize(title);
+    double scale = Math.min(2, Math.sqrt(MAX_PIXELS / full.width / full.height));
+    if (scale < MIN_SCALE) return null;
+    var image = new BufferedImage((int) (full.width * scale), (int) (full.height * scale),
+        BufferedImage.TYPE_3BYTE_BGR);
+    var g = image.createGraphics();
+    g.scale(scale, scale);
+    paintTitled(g, title);
+    g.dispose();
+    return image;
+  }
+
+  /** The size of the whole diagram with its title and legend. */
+  Dimension titledSize(String title) {
+    int fullWidth = Math.max(size.width, 2 * pad + metrics.stringWidth(title));
+    for (var name : legend().keySet()) {
+      fullWidth = Math.max(fullWidth, 5 * pad + metrics.stringWidth(name));
+    }
+    return new Dimension(fullWidth, legendHeight() + headerHeight() + size.height);
+  }
+
+  private int legendHeight() {
+    return 2 * pad + (metrics.getHeight() + pad) * (1 + legend().size());
+  }
+
+  /** Paints what titledSize is the size of. */
+  void paintTitled(Graphics2D g, String title) {
     double shown = zoom;
     zoom = 1;
     exporting = true;
     try {
-      return paintImage(title);
+      paintAll(g, title);
     } finally {
       zoom = shown;
       exporting = false;
     }
   }
 
-  private BufferedImage paintImage(String title) {
+  private void paintAll(Graphics2D g, String title) {
     var header = header(null);
     header.setSize(header.getPreferredSize());
     int line = metrics.getHeight() + pad;
     var legend = legend();
-    int top = 2 * pad + line * (1 + legend.size());
-    int fullWidth = Math.max(size.width, 2 * pad + metrics.stringWidth(title));
-    for (var name : legend.keySet()) {
-      fullWidth = Math.max(fullWidth, 5 * pad + metrics.stringWidth(name));
-    }
-    int fullHeight = top + header.getHeight() + size.height;
-    double scale = Math.min(2, Math.sqrt(MAX_PIXELS / fullWidth / fullHeight));
-    if (scale < MIN_SCALE) return null;
-
-    var image = new BufferedImage((int) (fullWidth * scale), (int) (fullHeight * scale),
-        BufferedImage.TYPE_3BYTE_BGR);
-    var g = image.createGraphics();
+    int top = legendHeight();
+    var full = titledSize(title);
     GraphicsUtil.setupAAPainting(g);
-    g.scale(scale, scale);
     g.setColor(getBackground());
-    g.fillRect(0, 0, fullWidth, fullHeight);
+    g.fillRect(0, 0, full.width, full.height);
     g.setFont(getFont().deriveFont(Font.BOLD));
     g.setColor(UIUtil.getLabelForeground());
     int y = pad + metrics.getAscent();
@@ -846,11 +865,9 @@ final class DiagramView extends JComponent {
     g.translate(0, top);
     header.paint(g);
     g.translate(0, header.getHeight());
-    g.setClip(0, 0, fullWidth, size.height);
+    g.setClip(0, 0, full.width, size.height);
     hovered = null;
     paintComponent(g);
-    g.dispose();
-    return image;
   }
 
   /** The lifeline whose name is at an x position in the header, or -1. The first is the caller. */

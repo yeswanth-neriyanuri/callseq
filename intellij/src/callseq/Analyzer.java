@@ -282,6 +282,7 @@ final class Analyzer {
           if (exit.loopOnly() ? loops : follows) result.addFirst(exit);
         }
         case FieldUse use -> result.addFirst(use);
+        case Remark remark -> result.addFirst(remark);
         case LockChange change -> {
           if (locks.contains(change.lock())) result.addFirst(change);
         }
@@ -331,6 +332,7 @@ final class Analyzer {
       case Exit exit -> false;
       case LockChange change -> false;
       case FieldUse use -> false;
+      case Remark remark -> false;
       case Fragment fragment -> fragment.sections().stream()
           .flatMap(s -> s.items().stream()).anyMatch(Analyzer::hasCall);
     };

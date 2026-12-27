@@ -69,6 +69,7 @@ public final class TestStarter implements ApplicationStarter {
       testCaret();
       testLibraries();
       testKotlin();
+      testSaved();
       return;
     }
     testSample();
@@ -86,7 +87,7 @@ public final class TestStarter implements ApplicationStarter {
     testCaffeinePaths();
     testSpring();
     for (var name : List.of("locks", "caffeine", "caffeine-paths", "spring")) {
-      for (var extension : List.of(".png", ".mmd")) {
+      for (var extension : List.of(".png", ".mmd", ".svg", ".puml")) {
         var file = output.resolve("export-" + name + extension);
         long deadline = System.nanoTime() + 20_000_000_000L;
         while (System.nanoTime() < deadline
@@ -100,6 +101,19 @@ public final class TestStarter implements ApplicationStarter {
   private static boolean isComplete(Path file) throws Exception {
     if (!java.nio.file.Files.exists(file)) return false;
     var bytes = java.nio.file.Files.readAllBytes(file);
+    if (file.toString().endsWith(".puml")) {
+      var text = new String(bytes);
+      return text.startsWith("@startuml\n") && text.endsWith("@enduml\n")
+          && text.lines().filter(l -> l.strip().startsWith("activate ")).count()
+          == text.lines().filter(l -> l.strip().startsWith("deactivate ")).count()
+          && text.lines().filter(l -> l.strip().matches("(opt|alt|loop) .*")).count()
+          == text.lines().filter(l -> l.strip().equals("end")).count();
+    }
+    if (file.toString().endsWith(".svg")) {
+      var factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+      factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+      return factory.newDocumentBuilder().parse(file.toFile()).getElementsByTagName("text").getLength() > 5;
+    }
     if (file.toString().endsWith(".mmd")) return new String(bytes).matches("(?s).*\n  deactivate p\\d+\n");
     var end = new String(bytes, Math.max(0, bytes.length - 8), Math.min(8, bytes.length),
         java.nio.charset.StandardCharsets.ISO_8859_1);
@@ -507,6 +521,78 @@ public final class TestStarter implements ApplicationStarter {
     has(panel, "Shelf.put()");
     has(panel, "Box.open()");
     has(panel, "Shelf.step() [target]");
+  }
+
+  private void testSaved() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    edt(() -> { fold(panel, "DefaultOrders.joined()"); return null; });
+    await(panel, "DefaultOrders.joined() +");
+    laneMenu(panel, "Mail", "Hide Mail, Keep What It Calls");
+    laneMenu(panel, "Till", "Move Left");
+    annotate(panel, "Audit.record()", "Own transaction.\nSurvives a rollback.");
+    has(panel, "Audit.record() - [@Transactional REQUIRES_NEW] {transaction}\nnote Own transaction.\n"
+        + "note Survives a rollback.\nbegins new transaction\n");
+    annotate(panel, "Till.open()", "A leaf.");
+    var expected = text(panel).split("\n", 2)[1];
+    var lanes = lifelines(panel);
+    invoke(panel, "saveAs", "Placing an order");
+    check("the tab is named", "Placing an order", title());
+    picture(panel, "notes.png");
+    int tabs = tabs();
+    // Goes through the text of the file, as after a restart
+    edt(() -> {
+      var type = panel.getClass().getClassLoader().loadClass("callseq.SavedDiagrams");
+      var service = (com.intellij.openapi.components.PersistentStateComponent<?>) project.getService(type);
+      reload(service);
+      return null;
+    });
+    menuItem(panel, "savedMenu", "Open Placing an order");
+    long deadline = System.nanoTime() + 10_000_000_000L;
+    while (tabs() == tabs && System.nanoTime() < deadline) Thread.sleep(50);
+    var opened = edt(() -> ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
+        .getContentManager().getSelectedContent().getComponent());
+    await(opened, "note Own transaction.");
+    check("a saved diagram looks the same", expected, text(opened).split("\n", 2)[1]);
+    check("also its columns", lanes, lifelines(opened));
+    annotate(opened, "Till.open()", "");
+    hasNot(opened, "A leaf.");
+    var other = show("shop.Till", "open");
+    menuItem(other, "savedMenu", "Open Placing an order");
+    deadline = System.nanoTime() + 10_000_000_000L;
+    while (tabs() < tabs + 3 && System.nanoTime() < deadline) Thread.sleep(50);
+    var again = edt(() -> ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
+        .getContentManager().getSelectedContent().getComponent());
+    await(again, "note Own transaction.");
+    hasNot(again, "A leaf.");
+  }
+
+  private static <T> void reload(com.intellij.openapi.components.PersistentStateComponent<T> service)
+      throws Exception {
+    var xml = com.intellij.util.xmlb.XmlSerializer.serialize(service.getState());
+    @SuppressWarnings("unchecked") var type = (Class<T>) service.getState().getClass();
+    var text = com.intellij.openapi.util.JDOMUtil.write(xml);
+    service.loadState(com.intellij.util.xmlb.XmlSerializer.deserialize(
+        com.intellij.openapi.util.JDOMUtil.load(text), type));
+  }
+
+  private static void annotate(JComponent panel, String call, String text) throws Exception {
+    edt(() -> {
+      var view = view(panel);
+      var callAt = view.getClass().getDeclaredMethod("callAt", Point.class);
+      callAt.setAccessible(true);
+      var path = call(callAt.invoke(view, find(view, call)), "path");
+      var annotate = panel.getClass().getDeclaredMethod("annotate", String.class, String.class);
+      annotate.setAccessible(true);
+      return annotate.invoke(panel, path, text);
+    });
+  }
+
+  private static void invoke(JComponent panel, String method, String argument) throws Exception {
+    edt(() -> {
+      var found = panel.getClass().getDeclaredMethod(method, String.class);
+      found.setAccessible(true);
+      return found.invoke(panel, argument);
+    });
   }
 
   private void testLibraries() throws Exception {
@@ -1423,6 +1509,7 @@ public final class TestStarter implements ApplicationStarter {
             .append(values.get("async").equals(true) ? " async" : "").append(context(values)).append('\n');
       }
       case "Fragment" -> lines.append(values.get("kind")).append(' ');
+      case "Remark" -> lines.append("note ").append(call(item, "text")).append('\n');
       case "LockChange", "FieldUse" -> lines.append(call(item, "text")).append('\n');
       case "Exit" -> lines.append("exit ").append(values.get("condition")).append(" -> ")
           .append(values.get("label")).append('\n');
@@ -1486,10 +1573,15 @@ public final class TestStarter implements ApplicationStarter {
 
   /** Writes both formats, as the save dialogs would. */
   private void export(JComponent panel, String name) throws Exception {
-    for (var format : List.of("Png", "Mermaid")) {
+    for (var format : List.of("Png", "Mermaid", "Svg", "PlantUml")) {
       var write = panel.getClass().getDeclaredMethod("write" + format, Path.class);
       write.setAccessible(true);
-      write.invoke(panel, output.resolve("export-" + name + (format.equals("Png") ? ".png" : ".mmd")));
+      write.invoke(panel, output.resolve("export-" + name + switch (format) {
+        case "Png" -> ".png";
+        case "Mermaid" -> ".mmd";
+        case "Svg" -> ".svg";
+        default -> ".puml";
+      }));
     }
   }
 

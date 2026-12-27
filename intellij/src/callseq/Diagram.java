@@ -2,7 +2,9 @@ package callseq;
 
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.SmartPsiElementPointer;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -114,6 +116,30 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
     String text() {
       return kind + " " + field;
     }
+  }
+
+  /** A line of what the user noted about a call. */
+  record Remark(int lane, String text, Context context) implements Item {}
+
+  /** Adds the user's notes, which are by the path of their call, under the calls. */
+  Diagram withNotes(Map<String, String> notes) {
+    return notes.isEmpty() ? this
+        : new Diagram(lifelines, withNotes(items, notes), calls, unresolved, truncated, warnings);
+  }
+
+  private static List<Item> withNotes(List<Item> items, Map<String, String> notes) {
+    return items.stream().<Item>map(item -> switch (item) {
+      case Call call -> {
+        var body = new ArrayList<Item>();
+        notes.getOrDefault(call.path(), "").lines()
+            .forEach(line -> body.add(new Remark(call.to(), line, call.context())));
+        body.addAll(withNotes(call.body(), notes));
+        yield call.with(call.from(), call.to(), call.async(), body);
+      }
+      case Fragment fragment -> new Fragment(fragment.kind(), fragment.sections().stream()
+          .map(s -> new Section(s.label(), withNotes(s.items(), notes))).toList());
+      default -> item;
+    }).toList();
   }
 
   /** A box around calls that are conditional or repeated, with a section per branch. */

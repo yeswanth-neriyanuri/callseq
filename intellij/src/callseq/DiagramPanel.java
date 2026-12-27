@@ -24,6 +24,7 @@ import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.JBPopupMenu;
+import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.SystemInfo;
 import com.intellij.openapi.util.TextRange;
@@ -54,6 +55,8 @@ import java.util.regex.*;
 import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
+import org.apache.batik.dom.GenericDOMImplementation;
+import org.apache.batik.svggen.SVGGraphics2D;
 
 /** A tab with one method's diagram, and the controls for how much of it to show. */
 final class DiagramPanel extends JPanel implements Disposable {
@@ -153,6 +156,9 @@ final class DiagramPanel extends JPanel implements Disposable {
       if (view != null) exportMenu().show(export, 0, export.getHeight());
     });
     controls.add(export);
+    var saved = new JButton("Saved");
+    saved.addActionListener(e -> savedMenu().show(saved, 0, saved.getHeight()));
+    controls.add(saved);
     reset.addActionListener(e -> arrange(() -> page.lanes.reset()));
     reset.setVisible(false);
     controls.add(reset);
@@ -202,7 +208,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     depthLabel.setText(page.callers ? "Levels up:" : "Depth:");
     back.setVisible(!past.isEmpty());
     forward.setVisible(!future.isEmpty());
-    titled.accept(page.title);
+    titled.accept(page.savedAs == null ? page.title : page.savedAs);
+    if (page.hide != null) hide.setText(page.hide);
+    page.hide = null;
   }
 
   /** Shows another diagram in this tab, which can be gone back from. */
@@ -551,7 +559,7 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   private void show(Diagram analyzed) {
     source = analyzed;
-    diagram = page.lanes.apply(source);
+    diagram = page.lanes.apply(source).withNotes(page.notes);
     reset.setVisible(page.lanes.isChanged());
     int count = diagram.warnings().size();
     warnings.setVisible(contexts.isSelected() && count > 0);
@@ -676,18 +684,91 @@ final class DiagramPanel extends JPanel implements Disposable {
     return menu;
   }
 
+  private JPopupMenu savedMenu() {
+    var menu = new JBPopupMenu();
+    item(menu, "Save This Diagram…", () -> {
+      var name = Messages.showInputDialog(project, "Name, which replaces a diagram that has it:",
+          "Save Diagram", null, (page.savedAs == null) ? page.title : page.savedAs, null);
+      if (name != null && !name.isBlank()) saveAs(name.strip());
+    });
+    var diagrams = SavedDiagrams.of(project);
+    if (diagrams.names().isEmpty()) return menu;
+    menu.addSeparator();
+    var delete = new JMenu("Delete");
+    for (var name : diagrams.names()) {
+      item(menu, "Open " + name, () -> SequenceToolWindow.openSaved(project, name));
+      var entry = new JMenuItem(name);
+      entry.addActionListener(e -> {
+        diagrams.delete(name);
+        status.setText("Deleted " + name + ".");
+      });
+      delete.add(entry);
+    }
+    menu.addSeparator();
+    menu.add(delete);
+    return menu;
+  }
+
+  private void saveAs(String name) {
+    boolean saved = ReadAction.computeBlocking(
+        () -> SavedDiagrams.of(project).save(name, page, hide.getText().strip()));
+    if (saved) {
+      page.savedAs = name;
+      titled.accept(name);
+    }
+    status.setText(saved ? "Saved as " + name + ", in .idea/callseq.xml."
+        : "Code in a local class cannot be saved, as it has no name to find it by.");
+  }
+
+  /** Sets the user's note about a call, or removes it if empty. A saved diagram keeps it. */
+  private void annotate(String path, String text) {
+    if (text.isBlank()) page.notes.remove(path);
+    else page.notes.put(path, text.strip());
+    arrange(() -> {});
+    if (page.savedAs != null) saveAs(page.savedAs);
+  }
+
   private JPopupMenu exportMenu() {
     var menu = new JBPopupMenu();
     item(menu, "Save as PNG…", () -> save("png", this::writePng));
+    item(menu, "Save as SVG…", () -> save("svg", this::writeSvg));
     menu.addSeparator();
     item(menu, "Copy as Mermaid", () -> copy(mermaid()));
     item(menu, "Copy as Markdown", () -> copy("```mermaid\n" + mermaid() + "```\n"));
     item(menu, "Save as Mermaid…", () -> save("mmd", this::writeMermaid));
+    menu.addSeparator();
+    item(menu, "Copy as PlantUML", () -> {
+      CopyPasteManager.getInstance().setContents(new StringSelection(plantUml()));
+      status.setText("Copied.");
+    });
+    item(menu, "Save as PlantUML…", () -> save("puml", this::writePlantUml));
     return menu;
   }
 
   private String mermaid() {
     return Mermaid.write(diagram, contexts.isSelected(), isOn(Option.ARGUMENTS));
+  }
+
+  private String plantUml() {
+    return PlantUml.write(diagram, page.title, contexts.isSelected(), isOn(Option.ARGUMENTS));
+  }
+
+  private void writePlantUml(Path file) {
+    var text = plantUml();
+    write(file, "", () -> Files.writeString(file, text));
+  }
+
+  private void writeSvg(Path file) {
+    var document = GenericDOMImplementation.getDOMImplementation()
+        .createDocument("http://www.w3.org/2000/svg", "svg", null);
+    var g = new SVGGraphics2D(document);
+    g.setSVGCanvasSize(view.titledSize(page.title));
+    view.paintTitled(g, page.title);
+    write(file, "", () -> {
+      try (var out = Files.newBufferedWriter(file)) {
+        g.stream(out, true);
+      }
+    });
   }
 
   private void copy(String text) {
@@ -777,6 +858,11 @@ final class DiagramPanel extends JPanel implements Disposable {
     if (call.fold() != Fold.NONE) {
       item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
     }
+    item(menu, page.notes.containsKey(call.path()) ? "Edit Note…" : "Add Note…", () -> {
+      var text = Messages.showMultilineInputDialog(project, "Clear it to remove the note.",
+          "Note on " + name, page.notes.getOrDefault(call.path(), ""), null, null);
+      if (text != null) annotate(call.path(), text);
+    });
     item(menu, "Highlight Every Call to " + name,
         () -> find.setText(DiagramView.qualifiedName(call)));
     menu.addSeparator();
