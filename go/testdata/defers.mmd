@@ -1,0 +1,14 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as store
+  p0->>p1: defers()
+  activate p1
+  p1->>p1: key()
+  p1->>p2: flush()
+  opt on return, deferred
+  p1->>p2: work()
+  p1->>p2: close()
+  end
+  deactivate p1

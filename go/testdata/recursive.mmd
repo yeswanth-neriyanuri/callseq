@@ -1,0 +1,8 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  p0->>p1: recursive()
+  activate p1
+  p1->>p1: recursive() [recursive]
+  deactivate p1

@@ -1,0 +1,51 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as loop
+  p0->>p1: channels()
+  activate p1
+  p1->>p1: newLoop()
+  activate p1
+  loop each of []string{…}
+  par in a new goroutine
+  p1-)p1: go deliver()
+  activate p1
+  loop each received from messages
+  Note over p1: sent by loop.stop()
+  end
+  deactivate p1
+  end
+  end
+  par in a new goroutine
+  p1-)p2: go run()
+  activate p2
+  loop forever
+  alt received from l.done
+  Note over p2: closed by loop.stop()
+  else received from l.events
+  Note over p2: sent by loop.ask()
+  p2-)p2: send to e.reply [received in ask()]
+  end
+  end
+  deactivate p2
+  end
+  deactivate p1
+  p1->>p2: ask()
+  activate p2
+  alt sent to l.events
+  p2-)p2: send to l.events [received in run()]
+  else received from l.done
+  Note over p2: closed by loop.stop()
+  end
+  Note over p2: receives from e.reply, sent by loop.run()
+  deactivate p2
+  p1->>p2: stop()
+  activate p2
+  p2-)p1: send to l.peers["a"] [received in deliver()]
+  Note over p2: send to l.extra, no receiver found
+  opt on return, deferred
+  Note over p2: close l.done, received in loop.run() or loop.ask()
+  end
+  deactivate p2
+  deactivate p1

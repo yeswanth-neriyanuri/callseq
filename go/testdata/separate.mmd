@@ -1,0 +1,25 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  p0->>p1: separate()
+  activate p1
+  par in a new goroutine
+  p1-)p1: go waitLeft()
+  activate p1
+  Note over p1: receives from left, sent by notify() or separate()
+  deactivate p1
+  end
+  par in a new goroutine
+  p1-)p1: go waitRight()
+  activate p1
+  Note over p1: receives from right, sent by notify()
+  deactivate p1
+  end
+  p1->>p1: notify()
+  activate p1
+  Note over p1: send to ch, received in waitLeft() or waitRight()
+  deactivate p1
+  p1->>p1: notify() [shown above]
+  p1-)p1: send to left [received in waitLeft()]
+  deactivate p1

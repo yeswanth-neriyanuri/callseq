@@ -1,0 +1,32 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as store
+  p0->>p1: main()
+  activate p1
+  p1->>p1: branches()
+  activate p1
+  p1->>p2: open()
+  break err != nil, then return
+  p1->>p2: close()
+  end
+  alt n #gt; 1 && s.Size() #lt; 3
+  p1->>p2: flush()
+  else otherwise
+  p1->>p1: key()
+  p1->>p2: work()
+  end
+  alt n is 1 or 2
+  p1->>p2: work()
+  else otherwise
+  p1->>p2: close()
+  end
+  loop each of n
+  p1->>p2: work()
+  end
+  loop forever
+  p1->>p2: flush()
+  end
+  deactivate p1
+  deactivate p1

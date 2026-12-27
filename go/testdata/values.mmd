@@ -1,0 +1,22 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as store
+  p0->>p1: values()
+  activate p1
+  opt when retry is run
+  p1->>p2: open()
+  end
+  p1->>p1: retry()
+  p1->>p1: apply()
+  opt when s.flush is run
+  p1->>p2: flush()
+  end
+  p1->>p2: close()
+  p1->>p2: work()
+  p1->>p1: apply()
+  opt when the function is run
+  p1->>p2: work()
+  end
+  deactivate p1

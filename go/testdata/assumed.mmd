@@ -1,0 +1,24 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as shape.Square
+  participant p3 as package shape
+  participant p4 as shape.Circle
+  p0->>p1: interfaces()
+  activate p1
+  p1->>p2: Area()
+  activate p2
+  p2->>p3: multiply()
+  deactivate p2
+  p1->>p4: Name()
+  activate p4
+  p4->>p3: label()
+  deactivate p4
+  opt area is *shape.Circle
+  p1->>p4: Area()
+  activate p4
+  p4->>p3: multiply()
+  deactivate p4
+  end
+  deactivate p1

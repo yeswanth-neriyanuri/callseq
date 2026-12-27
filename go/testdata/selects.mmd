@@ -1,0 +1,20 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as store
+  p0->>p1: selects()
+  activate p1
+  p1->>p1: key()
+  alt received from s.jobs
+  Note over p1: sent by selects()
+  p1->>p2: work()
+  else sent to s.jobs
+  p1-)p1: send to s.jobs [received in selects()]
+  p1->>p2: flush()
+  else received from done
+  p1->>p2: close()
+  else no channel is ready
+  p1->>p2: open()
+  end
+  deactivate p1

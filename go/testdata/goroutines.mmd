@@ -1,0 +1,25 @@
+sequenceDiagram
+  autonumber
+  participant p0 as Caller
+  participant p1 as package main
+  participant p2 as store
+  p0->>p1: goroutines()
+  activate p1
+  p1->>p1: key()
+  par in a new goroutine
+  p1-)p2: go work()
+  end
+  par in a new goroutine
+  p1->>p2: flush()
+  opt on return, deferred
+  p1->>p2: close()
+  end
+  end
+  Note over p1: starts a goroutine for fmt.Println
+  par in a new goroutine
+  p1->>p2: work()
+  end
+  par in a new goroutine
+  p1-)p2: go flush()
+  end
+  deactivate p1
