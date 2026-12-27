@@ -5,23 +5,35 @@ import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.ActionUpdateThread;
+import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CustomShortcutSet;
 import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.actionSystem.KeyboardShortcut;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.editor.Editor;
+import com.intellij.openapi.editor.EditorFactory;
+import com.intellij.openapi.editor.EditorKind;
+import com.intellij.openapi.editor.event.CaretEvent;
+import com.intellij.openapi.editor.event.CaretListener;
 import com.intellij.openapi.fileChooser.FileChooserFactory;
 import com.intellij.openapi.fileChooser.FileSaverDescriptor;
+import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.JBPopupMenu;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.SystemInfo;
+import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.psi.*;
 import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.InplaceButton;
+import com.intellij.ui.OnePixelSplitter;
 import com.intellij.ui.components.*;
+import com.intellij.util.Alarm;
 import com.intellij.util.ThrowableRunnable;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.util.ui.ColorIcon;
@@ -35,6 +47,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.*;
@@ -46,8 +59,6 @@ import javax.swing.event.DocumentEvent;
 final class DiagramPanel extends JPanel implements Disposable {
   private static final String HIDE_KEY = "callseq.hide";
   private static final String CONTEXTS_KEY = "callseq.contexts";
-  private static final int DEFAULT_DEPTH = 4;
-  private static final int DEFAULT_LEVELS = 3;
   private static final String MINIMAP_KEY = "callseq.minimap";
   private static final int MAX_LEGEND = 8;
   private static final double MIN_ZOOM = 0.05;
@@ -55,12 +66,16 @@ final class DiagramPanel extends JPanel implements Disposable {
   private static final double ZOOM_STEP = 1.2;
 
   private final Project project;
-  private final SmartPsiElementPointer<PsiMethod> start;
-  private final boolean callers;
-  private final String title;
-  private final Set<String> chosen = new LinkedHashSet<>();
-  private final Map<String, Boolean> folds = new HashMap<>();
-  private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
+  private final Consumer<String> titled;
+  private final Deque<Page> past = new ArrayDeque<>();
+  private final Deque<Page> future = new ArrayDeque<>();
+  private Page page;
+  private final InplaceButton back =
+      new InplaceButton("Back", AllIcons.Actions.Back, e -> travel(past, future));
+  private final InplaceButton forward =
+      new InplaceButton("Forward", AllIcons.Actions.Forward, e -> travel(future, past));
+  private final JBLabel depthLabel = new JBLabel();
+  private final JSpinner depth = new JSpinner(new SpinnerNumberModel(1, 1, 100, 1));
   private final JBTextField hide = new JBTextField(22);
   private final JBTextField find = new JBTextField(16);
   private final JBLabel found = new JBLabel();
@@ -82,26 +97,33 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JBCheckBox showMinimap = new JBCheckBox("Minimap");
   private final JButton zoomLevel = new JButton("100%");
   private double zoom = 1;
-  private final Lanes lanes = new Lanes();
   private final JButton reset = new JButton("Reset Columns");
+  private final Preview preview;
+  private final OnePixelSplitter split = new OnePixelSplitter(false, "callseq.preview", 0.65f);
+  private final Alarm caretMoved = new Alarm(this);
   private DiagramView view;
   /** As analyzed, and with the lanes as the user wants them. */
   private Diagram source;
   private Diagram diagram;
 
-  /** Callers is whether to show the paths to the method, instead of the calls that it makes. */
-  DiagramPanel(Project project, PsiMethod method, boolean callers, String title) {
+  /** Titled is told what the tab shows whenever that changes. */
+  DiagramPanel(Project project, Page page, Consumer<String> titled) {
     super(new BorderLayout());
-    this.callers = callers;
-    this.title = title;
-    if (callers) depth.setValue(DEFAULT_LEVELS);
     this.project = project;
-    this.start = SmartPointerManager.createPointer(method);
+    this.titled = titled;
+    this.page = page;
+    preview = new Preview(project);
+    Disposer.register(this, preview);
+    depth.setValue(page.depth);
 
     hide.setText(PropertiesComponent.getInstance(project).getValue(HIDE_KEY, ""));
     hide.getEmptyText().setText("Regex on Class.method, e.g. ^Node\\.|\\.log");
     hide.addActionListener(e -> hideChanged());
-    depth.addChangeListener(e -> refresh());
+    depth.addChangeListener(e -> {
+      if (this.page.depth == (Integer) depth.getValue()) return; // set by going to a page
+      this.page.depth = (Integer) depth.getValue();
+      refresh();
+    });
     contexts.setSelected(PropertiesComponent.getInstance(project).getBoolean(CONTEXTS_KEY, true));
     contexts.setToolTipText("Shade the calls made while holding a lock, and color those handed to "
         + "another thread");
@@ -114,7 +136,9 @@ final class DiagramPanel extends JPanel implements Disposable {
 
     addFind();
     var controls = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4)));
-    controls.add(new JBLabel(callers ? "Levels up:" : "Depth:"));
+    controls.add(back);
+    controls.add(forward);
+    controls.add(depthLabel);
     controls.add(depth);
     controls.add(new JBLabel("Hide:"));
     controls.add(hide);
@@ -128,7 +152,7 @@ final class DiagramPanel extends JPanel implements Disposable {
       if (view != null) exportMenu().show(export, 0, export.getHeight());
     });
     controls.add(export);
-    reset.addActionListener(e -> arrange(lanes::reset));
+    reset.addActionListener(e -> arrange(() -> page.lanes.reset()));
     reset.setVisible(false);
     controls.add(reset);
     addZoom(controls);
@@ -144,19 +168,124 @@ final class DiagramPanel extends JPanel implements Disposable {
     top.add(controls, BorderLayout.NORTH);
     top.add(legend, BorderLayout.SOUTH);
     add(top, BorderLayout.NORTH);
-    add(scroll, BorderLayout.CENTER);
-    add(minimap, BorderLayout.EAST);
-    addComponentListener(new ComponentAdapter() {
+    var body = new JPanel(new BorderLayout());
+    body.add(scroll, BorderLayout.CENTER);
+    body.add(minimap, BorderLayout.EAST);
+    split.setFirstComponent(body);
+    if (isOn(Option.PREVIEW)) split.setSecondComponent(preview);
+    add(split, BorderLayout.CENTER);
+    body.addComponentListener(new ComponentAdapter() {
       @Override public void componentResized(ComponentEvent e) {
         updateMinimap();
       }
     });
     scroll.getVerticalScrollBar().setUnitIncrement(JBUI.scale(20));
+    shortcut(IdeActions.ACTION_GOTO_BACK, () -> !past.isEmpty(), () -> travel(past, future));
+    shortcut(IdeActions.ACTION_GOTO_FORWARD, () -> !future.isEmpty(), () -> travel(future, past));
+    EditorFactory.getInstance().getEventMulticaster().addCaretListener(new CaretListener() {
+      @Override public void caretPositionChanged(CaretEvent e) {
+        if (e.getEditor().getProject() == project && isOn(Option.FOLLOW_CARET)
+            && e.getEditor().getEditorKind() != EditorKind.PREVIEW) {
+          caretMoved.cancelAllRequests();
+          caretMoved.addRequest(() -> follow(e.getEditor()), 150, ModalityState.any());
+        }
+      }
+    }, this);
+    showPage();
+  }
+
+  private void showPage() {
+    depth.setValue(page.depth);
+    depthLabel.setText(page.callers ? "Levels up:" : "Depth:");
+    back.setVisible(!past.isEmpty());
+    forward.setVisible(!future.isEmpty());
+    titled.accept(page.title);
+  }
+
+  /** Shows another diagram in this tab, which can be gone back from. */
+  private void visit(Page next) {
+    past.push(page);
+    future.clear();
+    turnTo(next);
+  }
+
+  private void travel(Deque<Page> from, Deque<Page> to) {
+    if (from.isEmpty()) return;
+    to.push(page);
+    turnTo(from.pop());
+  }
+
+  private void turnTo(Page next) {
+    page.position = scroll.getViewport().getViewPosition();
+    page = next;
+    if (page.position == null) page.position = new Point();
+    showPage();
+    refresh();
+  }
+
+  /** Selects the call that an editor's caret is on, or else the method that it is in. */
+  private void follow(Editor editor) {
+    var file = FileDocumentManager.getInstance().getFile(editor.getDocument());
+    if (view == null || file == null || editor.isDisposed()) return;
+    int offset = editor.getCaretModel().getOffset();
+    var path = ReadAction.computeBlocking(() -> view.callIn(file, offset));
+    if (path != null && !path.equals(page.selected)) select(path, false);
+  }
+
+  /** Selects a call. ByHand is whether the user did so here, and not in an editor. */
+  private void select(String path, boolean byHand) {
+    page.selected = path;
+    view.select(path);
+    view.scrollToSelected();
+    showPreview();
+    if (byHand && isOn(Option.OPEN_SELECTED) && view.selected() != null) {
+      open(view.selected().target(), false);
+    }
+  }
+
+  private void showPreview() {
+    if (split.getSecondComponent() == null || view.selected() == null) return;
+    var target = view.selected().target();
+    var range = ReadAction.computeBlocking(() -> rangeOf(target));
+    if (range != null) preview.show(target.getVirtualFile(), range.getStartOffset());
+  }
+
+  /** The keys that work while the diagram has the focus, as in a tree. */
+  private void addKeys(DiagramView view) {
+    key(view, "DOWN", () -> select(view.neighbor(1), true));
+    key(view, "UP", () -> select(view.neighbor(-1), true));
+    key(view, "HOME", () -> select("", true));
+    key(view, "LEFT", () -> {
+      var call = view.selected();
+      if (call != null && call.fold() == Fold.OPEN) toggle(call);
+      else select(view.parent(), true);
+    });
+    key(view, "RIGHT", () -> {
+      var call = view.selected();
+      if (call != null && call.fold() == Fold.CLOSED) toggle(call);
+      else select(view.neighbor(1), true);
+    });
+    key(view, "ENTER", () -> {
+      if (view.selected() != null) open(view.selected().target(), true);
+    });
+    key(view, "SPACE", () -> set(Option.PREVIEW, !isOn(Option.PREVIEW)));
+  }
+
+  private static void key(JComponent component, String key, Runnable action) {
+    component.getInputMap().put(KeyStroke.getKeyStroke(key), key);
+    component.getActionMap().put(key, new AbstractAction() {
+      @Override public void actionPerformed(ActionEvent e) {
+        action.run();
+      }
+    });
   }
 
   /** What can be turned on and off for every diagram of the project. */
   private enum Option {
-    ARGUMENTS("Show Arguments", true);
+    ARGUMENTS("Show Arguments", true),
+    PREVIEW("Preview the Selected Call's Code (Space)", false),
+    FOLLOW_CARET("Select the Call at the Editor's Caret", false),
+    OPEN_SELECTED("Open the Selected Call in the Editor", false);
 
     final String label;
     final boolean initially;
@@ -176,19 +305,22 @@ final class DiagramPanel extends JPanel implements Disposable {
     var menu = new JBPopupMenu();
     for (var option : Option.values()) {
       var item = new JCheckBoxMenuItem(option.label, isOn(option));
-      item.addActionListener(e -> {
-        PropertiesComponent.getInstance(project).setValue("callseq.option." + option.name(),
-            item.isSelected(), option.initially);
-        optionChanged(option);
-      });
+      item.addActionListener(e -> set(option, item.isSelected()));
       menu.add(item);
     }
     return menu;
   }
 
-  private void optionChanged(Option option) {
+  private void set(Option option, boolean on) {
+    PropertiesComponent.getInstance(project)
+        .setValue("callseq.option." + option.name(), on, option.initially);
     switch (option) {
       case ARGUMENTS -> arrange(() -> {});
+      case PREVIEW -> {
+        split.setSecondComponent(on ? preview : null);
+        if (view != null) showPreview();
+      }
+      case FOLLOW_CARET, OPEN_SELECTED -> {} // apply from the next change on
     }
   }
 
@@ -322,11 +454,24 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   /** Runs something on the keys that the user has for an editor action, within this panel. */
   private void shortcut(String actionId, Runnable action) {
+    shortcut(actionId, () -> true, action);
+  }
+
+  /** While it does not apply, the editor action has the keys. */
+  private void shortcut(String actionId, BooleanSupplier applies, Runnable action) {
     var original = ActionManager.getInstance().getAction(actionId);
-    if (original != null) {
-      DumbAwareAction.create(e -> action.run())
-          .registerCustomShortcutSet(original.getShortcutSet(), this, this);
-    }
+    if (original == null) return;
+    new DumbAwareAction() {
+      @Override public ActionUpdateThread getActionUpdateThread() {
+        return ActionUpdateThread.EDT;
+      }
+      @Override public void update(AnActionEvent e) {
+        e.getPresentation().setEnabled(applies.getAsBoolean());
+      }
+      @Override public void actionPerformed(AnActionEvent e) {
+        action.run();
+      }
+    }.registerCustomShortcutSet(original.getShortcutSet(), this, this);
   }
 
   private void find(String path) {
@@ -364,10 +509,12 @@ final class DiagramPanel extends JPanel implements Disposable {
         return;
       }
     }
-    int levels = (Integer) depth.getValue();
+    int levels = page.depth;
+    var start = page.start;
+    boolean callers = page.callers;
     var filter = excluded;
-    var classes = java.util.List.copyOf(chosen);
-    var toggled = Map.copyOf(folds);
+    var classes = java.util.List.copyOf(page.chosen);
+    var toggled = Map.copyOf(page.folds);
     status.setText("Reading the code…");
     ReadAction.nonBlocking(() -> {
           var method = start.getElement();
@@ -395,14 +542,16 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   private void show(Diagram analyzed) {
     source = analyzed;
-    diagram = lanes.apply(source);
-    reset.setVisible(lanes.isChanged());
+    diagram = page.lanes.apply(source);
+    reset.setVisible(page.lanes.isChanged());
     var match = (view == null) ? null : view.matchPath();
+    boolean focused = view != null && view.isFocusOwner();
     view = new DiagramView(diagram, contexts.isSelected(), isOn(Option.ARGUMENTS));
     view.setZoom(zoom);
     view.putClientProperty(Magnificator.CLIENT_PROPERTY_KEY,
         (Magnificator) (scale, at) -> zoom(zoom * scale, at));
     minimap.setView(view);
+    addKeys(view);
     showLegend();
     var mouse = new MouseAdapter() {
       @Override public void mouseMoved(MouseEvent e) {
@@ -423,27 +572,35 @@ final class DiagramPanel extends JPanel implements Disposable {
         var fold = view.foldAt(e.getPoint());
         var call = view.callAt(e.getPoint());
         if (fold != null) toggle(fold);
-        else if (call != null) open(call.target());
+        else if (call != null) {
+          select(call.path(), false);
+          open(call.target(), true);
+        }
       }
     };
     view.addMouseListener(mouse);
     view.addMouseMotionListener(mouse);
     // Keep the place when a control changes
-    var position = scroll.getViewport().getViewPosition();
+    var position = (page.position != null) ? page.position : scroll.getViewport().getViewPosition();
+    page.position = null;
     scroll.setViewportView(view);
     scroll.setColumnHeaderView(view.header(new DiagramView.HeaderActions() {
       @Override public void click(String name) {
         find.setText(name + ".");
       }
       @Override public void move(String name, String before) {
-        arrange(() -> lanes.move(source, name, before));
+        arrange(() -> page.lanes.move(source, name, before));
       }
       @Override public void popup(String name, MouseEvent event) {
         var menu = laneMenu(name);
         if (menu.getComponentCount() > 0) menu.show(event.getComponent(), event.getX(), event.getY());
       }
     }));
+    scroll.validate(); // or there is nowhere to scroll to in a longer diagram
     scroll.getViewport().setViewPosition(position);
+    if (focused) view.requestFocusInWindow();
+    view.select(page.selected);
+    showPreview();
     find(match);
     updateMinimap();
 
@@ -452,13 +609,13 @@ final class DiagramPanel extends JPanel implements Disposable {
     var text = diagram.calls() + (fewer ? " of " + source.calls() : "") + " calls, "
         + (diagram.lifelines().size() - 1)
         + (fewer ? " of " + (source.lifelines().size() - 1) : "") + " classes";
-    if (callers) {
+    if (page.callers) {
       text = source.items().isEmpty() ? "Every path to this is left out by Hide"
           : (source.calls() <= 1) ? "Nothing in the project was found to call this"
           : source.items().size() + " starting points, " + text;
     }
     if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
-    if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (callers ? "levels" : "depth") + ")";
+    if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (page.callers ? "levels" : "depth") + ")";
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
@@ -468,28 +625,28 @@ final class DiagramPanel extends JPanel implements Disposable {
   JPopupMenu laneMenu(String name) {
     var menu = new JBPopupMenu();
     if (name != null) {
-      if (!name.equals(lanes.focus())) {
-        item(menu, "Focus on " + name, () -> arrange(() -> lanes.focus(name)));
+      if (!name.equals(page.lanes.focus())) {
+        item(menu, "Focus on " + name, () -> arrange(() -> page.lanes.focus(name)));
       }
-      item(menu, "Hide " + name + ", Keep What It Calls", () -> arrange(() -> lanes.hide(name)));
+      item(menu, "Hide " + name + ", Keep What It Calls", () -> arrange(() -> page.lanes.hide(name)));
       var names = diagram.lifelines();
       int lane = names.indexOf(name);
       if (lane > 1) {
-        item(menu, "Move Left", () -> arrange(() -> lanes.move(source, name, names.get(lane - 1))));
+        item(menu, "Move Left", () -> arrange(() -> page.lanes.move(source, name, names.get(lane - 1))));
       }
       if (lane < names.size() - 1) {
         // Not past the hidden ones that may follow, which would seem to do nothing
         item(menu, "Move Right",
-            () -> arrange(() -> lanes.move(source, names.get(lane + 1), name)));
+            () -> arrange(() -> page.lanes.move(source, names.get(lane + 1), name)));
       }
     }
-    if (lanes.focus() != null || !lanes.hidden().isEmpty()) {
+    if (page.lanes.focus() != null || !page.lanes.hidden().isEmpty()) {
       if (menu.getComponentCount() > 0) menu.addSeparator();
-      if (lanes.focus() != null) {
-        item(menu, "Stop Focusing on " + lanes.focus(), () -> arrange(() -> lanes.focus(null)));
+      if (page.lanes.focus() != null) {
+        item(menu, "Stop Focusing on " + page.lanes.focus(), () -> arrange(() -> page.lanes.focus(null)));
       }
-      for (var other : lanes.hidden()) {
-        item(menu, "Show " + other, () -> arrange(() -> lanes.unhide(other)));
+      for (var other : page.lanes.hidden()) {
+        item(menu, "Show " + other, () -> arrange(() -> page.lanes.unhide(other)));
       }
     }
     return menu;
@@ -521,14 +678,14 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   private void save(String extension, Consumer<Path> writer) {
     var descriptor = new FileSaverDescriptor("Export Diagram", "", extension);
-    var name = title.replaceAll("[^\\w.]+", "-") + "." + extension;
+    var name = page.title.replaceAll("[^\\w.]+", "-") + "." + extension;
     var chosen = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
         .save(name);
     if (chosen != null) writer.accept(chosen.getFile().toPath());
   }
 
   private void writePng(Path file) {
-    var image = view.image(title);
+    var image = view.image(page.title);
     if (image == null) {
       status.setText("Too large for an image. Collapse some calls, or export as Mermaid.");
       return;
@@ -572,7 +729,7 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   /** Opens a call one level past the depth, or closes it. */
   private void toggle(Call call) {
-    folds.put(call.path(), call.fold() == Fold.CLOSED);
+    page.folds.put(call.path(), call.fold() == Fold.CLOSED);
     refresh();
   }
 
@@ -584,12 +741,14 @@ final class DiagramPanel extends JPanel implements Disposable {
   JPopupMenu menu(Call call) {
     var name = call.className() + "." + call.methodName().replace("new ", "");
     var menu = new JBPopupMenu();
-    item(menu, "Go to Method", () -> open(call.target()));
-    item(menu, "Go to Where It Is Called", () -> open(call.site()));
+    item(menu, "Go to Method", () -> open(call.target(), true));
+    item(menu, "Go to Where It Is Called", () -> open(call.site(), true));
     if (ReadAction.computeBlocking(call.target()::getElement) instanceof PsiMethod method
         && ReadAction.computeBlocking(method::getBody) != null) {
       item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
       item(menu, "Paths to Here", () -> SequenceToolWindow.open(project, method, true));
+      item(menu, "Go into It in This Tab", () -> visit(new Page(method, false)));
+      item(menu, "Paths to Here in This Tab", () -> visit(new Page(method, true)));
     }
     if (call.fold() != Fold.NONE) {
       item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
@@ -604,7 +763,7 @@ final class DiagramPanel extends JPanel implements Disposable {
       var submenu = new JMenu("Follow Implementation");
       for (var implementation : call.implementations()) {
         var entry = new JCheckBoxMenuItem(implementation.name(),
-            chosen.contains(implementation.qualifiedName()));
+            page.chosen.contains(implementation.qualifiedName()));
         entry.addActionListener(e -> choose(call, implementation.qualifiedName()));
         submenu.add(entry);
       }
@@ -622,9 +781,9 @@ final class DiagramPanel extends JPanel implements Disposable {
 
   /** Replaces the choice among a call's implementations, or clears it if already chosen. */
   private void choose(Call call, String implementation) {
-    boolean clear = chosen.contains(implementation);
-    call.implementations().forEach(other -> chosen.remove(other.qualifiedName()));
-    if (!clear) chosen.add(implementation);
+    boolean clear = page.chosen.contains(implementation);
+    call.implementations().forEach(other -> page.chosen.remove(other.qualifiedName()));
+    if (!clear) page.chosen.add(implementation);
     refresh();
   }
 
@@ -634,21 +793,24 @@ final class DiagramPanel extends JPanel implements Disposable {
     hideChanged();
   }
 
-  private void open(SmartPsiElementPointer<? extends PsiElement> pointer) {
+  /** Where an element is, by its name if it has one, or null if it no longer exists. */
+  private static TextRange rangeOf(SmartPsiElementPointer<? extends PsiElement> pointer) {
+    var element = pointer.getElement();
+    if (element instanceof PsiMethod method && method.getNameIdentifier() != null) {
+      element = method.getNameIdentifier();
+    }
+    return (element == null) ? null : element.getTextRange();
+  }
+
+  private void open(SmartPsiElementPointer<? extends PsiElement> pointer, boolean focus) {
     var file = pointer.getVirtualFile();
-    var range = ReadAction.computeBlocking(() -> {
-      var element = pointer.getElement();
-      if (element instanceof PsiMethod method && method.getNameIdentifier() != null) {
-        element = method.getNameIdentifier();
-      }
-      return (element == null) ? null : element.getTextRange();
-    });
+    var range = ReadAction.computeBlocking(() -> rangeOf(pointer));
     if (file == null || range == null) {
       status.setText("That code no longer exists. Press Refresh.");
       return;
     }
     new com.intellij.openapi.fileEditor.OpenFileDescriptor(project, file, range.getStartOffset())
-        .navigate(true);
+        .navigate(focus);
   }
 
   DiagramView view() {

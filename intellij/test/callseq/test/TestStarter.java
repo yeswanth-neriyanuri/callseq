@@ -64,6 +64,9 @@ public final class TestStarter implements ApplicationStarter {
       testLanes();
       testZoom();
       testArguments();
+      testKeys();
+      testHistory();
+      testCaret();
       return;
     }
     testSample();
@@ -533,6 +536,161 @@ public final class TestStarter implements ApplicationStarter {
     picture(panel, "moved.png");
   }
 
+  private void testKeys() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    key(panel, "DOWN");
+    check("the first key selects the first call", "place", selected(panel));
+    key(panel, "DOWN", "DOWN", "DOWN");
+    check("down goes into calls", "send", selected(panel));
+    key(panel, "LEFT");
+    check("left goes to the caller", "pay", selected(panel));
+    key(panel, "LEFT");
+    await(panel, "CardPayments.pay() + [bean: @Primary]");
+    check("then closes it, and it stays selected", "pay", selected(panel));
+    key(panel, "RIGHT");
+    await(panel, "CardPayments.pay() - ");
+    key(panel, "ENTER");
+    check("Enter opens the code", "pay", wordAtCaret());
+    key(panel, "SPACE");
+    var preview = edt(() -> previewOf(panel));
+    check("Space shows the code", true, preview != null);
+    key(panel, "RIGHT");
+    check("the preview is at the selected method", "send",
+        edt(() -> wordAt(previewOf(panel))));
+    check("the editor stays where it was", "pay", wordAtCaret());
+    edt(() -> {
+      panel.setSize(1100, 400);
+      layout(panel);
+      return null;
+    });
+    edt(() -> {
+      layout(panel);
+      var image = new BufferedImage(1100, 400, BufferedImage.TYPE_INT_RGB);
+      panel.paint(image.createGraphics());
+      return ImageIO.write(image, "png", new File(output.toFile(), "preview.png"));
+    });
+    menuItem(panel, "optionsMenu", "Open the Selected Call in the Editor");
+    key(panel, "DOWN", "DOWN");
+    check("or it can follow", "open", wordAtCaret());
+    menuItem(panel, "optionsMenu", "Open the Selected Call in the Editor");
+    key(panel, "SPACE");
+    check("Space hides the code", true, edt(() -> previewOf(panel)) == null);
+  }
+
+  private void testHistory() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    check("nothing to go back to", 0, edt(() -> arrowsShown(panel)));
+    edt(() -> { fold(panel, "DefaultOrders.joined()"); return null; });
+    await(panel, "DefaultOrders.joined() +");
+    var before = text(panel);
+    int tabs = tabs();
+    edt(() -> { menu(panel, "Mail.sendAll()", "Go into It in This Tab"); return null; });
+    awaitGone(panel, "OrderController.place()");
+    has(panel, "Mail.sendAll()\nMail.send() -");
+    check("it is the same tab", tabs, tabs());
+    check("with another title", "Mail.sendAll", title());
+    edt(() -> { menu(panel, "Gateway.send()", "Paths to Here in This Tab"); return null; });
+    await(panel, "starting points");
+    check("depth says levels", "Paths to Gateway.send", title());
+    travel(panel, "past", "future");
+    travel(panel, "past", "future");
+    await(panel, "OrderController.place()");
+    check("back brings back what was folded", before, text(panel));
+    check("and the title", "OrderController.place", title());
+    travel(panel, "future", "past");
+    await(panel, "\nMail.sendAll()\n");
+    check("both ways are offered", 2, edt(() -> arrowsShown(panel)));
+  }
+
+  private void testCaret() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    menuItem(panel, "optionsMenu", "Select the Call at the Editor's Caret");
+    caret("audit.outside()");
+    awaitSelected(panel, "outside");
+    caret("class Till { void open() { System");
+    awaitSelected(panel, "open");
+    menuItem(panel, "optionsMenu", "Select the Call at the Editor's Caret");
+    caret("audit.outside()");
+    Thread.sleep(400);
+    check("turned off", "open", selected(panel));
+  }
+
+  /** Puts the caret at the end of some text of the open file. */
+  private void caret(String text) throws Exception {
+    edt(() -> {
+      var editor = FileEditorManager.getInstance(project).getSelectedTextEditor();
+      int at = editor.getDocument().getText().indexOf(text);
+      if (at < 0) throw new AssertionError("Not in the open file: " + text);
+      editor.getCaretModel().moveToOffset(at + text.length());
+      return null;
+    });
+  }
+
+  private void awaitSelected(JComponent panel, String name) throws Exception {
+    long deadline = System.nanoTime() + 5_000_000_000L;
+    while (!name.equals(selected(panel)) && System.nanoTime() < deadline) Thread.sleep(50);
+    check("the call at the caret", name, selected(panel));
+  }
+
+  private static String selected(JComponent panel) throws Exception {
+    return edt(() -> {
+      var call = call(view(panel), "selected");
+      return (call == null) ? "none" : (String) call(call, "methodName");
+    });
+  }
+
+  private static void key(JComponent panel, String... keys) throws Exception {
+    for (var key : keys) {
+      edt(() -> {
+        var view = view(panel);
+        var name = view.getInputMap().get(KeyStroke.getKeyStroke(key));
+        view.getActionMap().get(name).actionPerformed(new ActionEvent(view, 0, key));
+        return null;
+      });
+    }
+  }
+
+  private static com.intellij.openapi.editor.Editor previewOf(JComponent panel) throws Exception {
+    for (var child : panel.getComponents()) {
+      if (child instanceof com.intellij.openapi.ui.Splitter split && split.getSecondComponent() != null) {
+        var editor = split.getSecondComponent().getClass().getDeclaredField("editor");
+        editor.setAccessible(true);
+        return (com.intellij.openapi.editor.Editor) editor.get(split.getSecondComponent());
+      }
+    }
+    return null;
+  }
+
+  private static String wordAt(com.intellij.openapi.editor.Editor editor) {
+    return editor.getDocument().getText().substring(editor.getCaretModel().getOffset())
+        .split("\\W", 2)[0];
+  }
+
+  private String title() throws Exception {
+    return edt(() -> ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
+        .getContentManager().getSelectedContent().getDisplayName());
+  }
+
+  /** How many of the back and forward buttons there are. */
+  private static int arrowsShown(JComponent panel) {
+    var controls = findBox(panel).getParent();
+    return (controls.getComponent(0).isVisible() ? 1 : 0) + (controls.getComponent(1).isVisible() ? 1 : 0);
+  }
+
+  private static void travel(JComponent panel, String from, String to) throws Exception {
+    edt(() -> {
+      var travel = panel.getClass().getDeclaredMethod("travel", Deque.class, Deque.class);
+      travel.setAccessible(true);
+      var fields = new Object[2];
+      for (int i = 0; i < 2; i++) {
+        var field = panel.getClass().getDeclaredField(i == 0 ? from : to);
+        field.setAccessible(true);
+        fields[i] = field.get(panel);
+      }
+      return travel.invoke(panel, fields);
+    });
+  }
+
   private void testArguments() throws Exception {
     var panel = show("shop.OrderController", "place");
     check("what the calls pass", true, labels(panel, true).containsAll(List.of(
@@ -609,8 +767,9 @@ public final class TestStarter implements ApplicationStarter {
     menuItem(panel, "fitMenu", "Fit Width");
     check("the width fits", true, edt(() -> view(panel).getPreferredSize().width
         <= scroll.getViewport().getWidth()));
-    var map = edt(() -> Arrays.stream(panel.getComponents())
-        .filter(c -> c.getClass().getSimpleName().equals("Minimap")).findFirst().orElseThrow());
+    var map = edt(() -> Arrays.stream(scroll.getParent()
+        .getComponents()).filter(c -> c.getClass().getSimpleName().equals("Minimap")).findFirst()
+        .orElseThrow());
     check("the map is there for a tall diagram", true, map.isVisible());
     press(panel, edt(() -> zoomLabel(panel)));
     edt(() -> { layout(panel); return null; });
@@ -912,10 +1071,13 @@ public final class TestStarter implements ApplicationStarter {
   }
 
   private static <T> T field(Container root, Class<T> type) {
+    if (root instanceof com.intellij.openapi.ui.Splitter split) {
+      return field((Container) split.getFirstComponent(), type);
+    }
     for (var child : root.getComponents()) {
       if (type.isInstance(child)) return type.cast(child);
       // Not into a scroll pane or a spinner, which have text fields of their own
-      if (child.getClass() == JPanel.class) {
+      if ((child.getClass() == JPanel.class || child instanceof com.intellij.openapi.ui.Splitter)) {
         var found = field((Container) child, type);
         if (found != null) return found;
       }

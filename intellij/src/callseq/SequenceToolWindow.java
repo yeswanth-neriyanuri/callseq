@@ -18,10 +18,9 @@ public final class SequenceToolWindow implements ToolWindowFactory, DumbAware {
 
   static DiagramPanel open(Project project, PsiMethod method, boolean callers) {
     var window = ToolWindowManager.getInstance(project).getToolWindow(ID);
-    var title = method.isConstructor() ? "new " + method.getName() : Analyzer.ownerAndName(method);
-    if (callers) title = "Paths to " + title;
-    var panel = new DiagramPanel(project, method, callers, title);
-    var content = ContentFactory.getInstance().createContent(panel, title, false);
+    var content = ContentFactory.getInstance().createContent(null, "", false);
+    var panel = new DiagramPanel(project, new Page(method, callers), content::setDisplayName);
+    content.setComponent(panel);
     content.setCloseable(true);
     content.setDisposer(panel);
     window.getContentManager().addContent(content);

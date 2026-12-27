@@ -2,6 +2,7 @@ package callseq;
 
 import callseq.Diagram.*;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.ui.ColorUtil;
 import com.intellij.ui.JBColor;
 import com.intellij.util.ui.GraphicsUtil;
@@ -78,11 +79,13 @@ final class DiagramView extends JComponent {
   private final List<Bar> bars = new ArrayList<>();
   private final Dimension size;
   private double zoom = 1;
+  private boolean exporting;
   private int width;
   private int y;
   private Arrow hovered;
   private List<Arrow> matches = List.of();
   private Arrow current;
+  private Arrow selected;
 
   /** Contexts is whether to show the locks and threads, and detailed what the calls pass. */
   DiagramView(Diagram diagram, boolean contexts, boolean detailed) {
@@ -372,8 +375,65 @@ final class DiagramView extends JComponent {
   }
 
   void scrollToMatch() {
-    if (current == null) return;
-    var bounds = new Rectangle(current.bounds());
+    scrollTo(current);
+  }
+
+  void scrollToSelected() {
+    scrollTo(selected);
+  }
+
+  /** Selects the call with a path, or none if there is no such call. */
+  void select(String path) {
+    selected = arrows.stream().filter(a -> a.call().path().equals(path)).findFirst().orElse(null);
+    repaint();
+  }
+
+  Call selected() {
+    return (selected == null) ? null : selected.call();
+  }
+
+  /** The path of the call some places below the selected one, or of the first. */
+  String neighbor(int offset) {
+    int index = (selected == null) ? 0 : arrows.indexOf(selected) + offset;
+    return arrows.isEmpty() ? null : arrows.get(Math.clamp(index, 0, arrows.size() - 1)).call().path();
+  }
+
+  /** The path of the call that the selected one is made in, of those that are shown. */
+  String parent() {
+    if (selected == null) return neighbor(0);
+    var path = selected.call().path();
+    while (path.contains("/")) {
+      path = path.substring(0, path.lastIndexOf('/'));
+      for (var arrow : arrows) {
+        if (arrow.call().path().equals(path)) return path;
+      }
+    }
+    return selected.call().path();
+  }
+
+  /** The path of the call at a place in the code, or of one to the method there; null if none. */
+  String callIn(VirtualFile file, int offset) {
+    Arrow best = null;
+    int length = Integer.MAX_VALUE;
+    for (var arrow : arrows) {
+      for (var pointer : List.of(arrow.call().site(), arrow.call().target())) {
+        // Not the pointer's own range, which it lacks for a method known from the index
+        var element = file.equals(pointer.getVirtualFile()) ? pointer.getElement() : null;
+        if (element == null || !element.getTextRange().containsOffset(offset)) continue;
+        int size = element.getTextLength();
+        // Of several calls to the same, stay on the selected one
+        if (size < length || (size == length && arrow == selected)) {
+          best = arrow;
+          length = size;
+        }
+      }
+    }
+    return (best == null) ? null : best.call().path();
+  }
+
+  private void scrollTo(Arrow arrow) {
+    if (arrow == null) return;
+    var bounds = new Rectangle(arrow.bounds());
     bounds.grow(4 * pad, 2 * row);
     scrollRectToVisible(new Rectangle((int) (bounds.x * zoom), (int) (bounds.y * zoom),
         (int) (bounds.width * zoom), (int) (bounds.height * zoom)));
@@ -486,6 +546,10 @@ final class DiagramView extends JComponent {
     }
     g.setColor(LINE);
     for (int x : columns) g.drawLine(x, clip.y, x, clip.y + clip.height);
+    if (selected != null && !exporting) {
+      g.setColor(ARROW);
+      g.draw(selected.bounds());
+    }
     var solid = g.getStroke();
     var dashed = new BasicStroke(1, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10,
         new float[] {4, 4}, 0);
@@ -733,10 +797,12 @@ final class DiagramView extends JComponent {
   BufferedImage image(String title) {
     double shown = zoom;
     zoom = 1;
+    exporting = true;
     try {
       return paintImage(title);
     } finally {
       zoom = shown;
+      exporting = false;
     }
   }
 

@@ -1,0 +1,34 @@
+package callseq;
+
+import com.intellij.psi.PsiMethod;
+import com.intellij.psi.SmartPointerManager;
+import com.intellij.psi.SmartPsiElementPointer;
+import java.awt.Point;
+import java.util.*;
+
+/** A diagram that a tab shows, or that it can go back to, with what the user did to it. */
+final class Page {
+  static final int DEFAULT_DEPTH = 4;
+  static final int DEFAULT_LEVELS = 3;
+
+  final SmartPsiElementPointer<PsiMethod> start;
+  /** Whether it is of the paths to the method, instead of the calls that it makes. */
+  final boolean callers;
+  final String title;
+  final Set<String> chosen = new LinkedHashSet<>();
+  final Map<String, Boolean> folds = new HashMap<>();
+  final Lanes lanes = new Lanes();
+  int depth;
+  /** The path of the selected call, or null. */
+  String selected;
+  /** Where to scroll to once it is drawn, or null to stay. */
+  Point position;
+
+  Page(PsiMethod method, boolean callers) {
+    this.start = SmartPointerManager.createPointer(method);
+    this.callers = callers;
+    this.depth = callers ? DEFAULT_LEVELS : DEFAULT_DEPTH;
+    this.title = (callers ? "Paths to " : "")
+        + (method.isConstructor() ? "new " + method.getName() : Analyzer.ownerAndName(method));
+  }
+}
