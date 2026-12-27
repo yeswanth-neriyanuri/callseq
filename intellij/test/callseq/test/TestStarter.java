@@ -35,7 +35,7 @@ public final class TestStarter implements ApplicationStarter {
   @Override public void main(List<String> args) {
     try {
       output = Path.of(args.get(2));
-      run(Path.of(args.get(1)), args.get(3));
+      run(Path.of(args.get(1)), args.get(3), args.get(4).equals("app"));
     } catch (Throwable t) {
       t.printStackTrace();
       failures++;
@@ -45,7 +45,7 @@ public final class TestStarter implements ApplicationStarter {
     Runtime.getRuntime().halt(failures == 0 ? 0 : 1);
   }
 
-  private void run(Path directory, String jdkHome) throws Exception {
+  private void run(Path directory, String jdkHome, boolean app) throws Exception {
     ApplicationManager.getApplication().invokeAndWait(() -> WriteAction.run(() -> {
       var type = SdkType.findByName("JavaSDK");
       var sdk = ProjectJdkTable.getInstance().createSdk("test-jdk", type);
@@ -59,6 +59,10 @@ public final class TestStarter implements ApplicationStarter {
     DumbService.getInstance(project).waitForSmartMode();
 
     registerToolWindow();
+    if (app) {
+      testSpringApp();
+      return;
+    }
     testSample();
     testStored();
     testFolding();
@@ -405,6 +409,68 @@ public final class TestStarter implements ApplicationStarter {
     has(access, "BoundedLocalCache.drainReadBuffer()");
   }
 
+  private void testSpringApp() throws Exception {
+    var panel = show("shop.OrderController", "place");
+    var expected = """
+        OrderController.place() [POST /orders/{id}]
+        DefaultOrders.place() - [@Transactional]
+        begins transaction
+        CardPayments.pay() - [bean: @Primary] {transaction}
+        Gateway.send() {transaction}
+        CashPayments.pay() - [bean: @Qualifier] {transaction}
+        Till.open() {transaction}
+        CardPayments.pay() + [bean: same name] [shown above] {transaction}
+        Tax.of() [2 implementations] {transaction}
+        OrderRepository.save() [by Spring Data] {transaction}
+        OrderRepository.findByName() [by Spring Data] {transaction}
+        DefaultOrders.audit() - [@Transactional REQUIRES_NEW ignored: called on itself] {transaction}
+        Gateway.send() {transaction}
+        DefaultOrders.joined() - {transaction}
+        Gateway.send() {transaction}
+        Audit.record() - [@Transactional REQUIRES_NEW] {transaction}
+        begins new transaction
+        Gateway.send() {new transaction}
+        ends new transaction
+        Audit.outside() - [@Transactional NOT_SUPPORTED] {transaction}
+        Gateway.send()
+        Mail.send() - [@Async] async task 1
+        Gateway.send() task 1
+        Mail.sendAll() - {transaction}
+        Mail.send() + [@Async ignored: called on itself] [shown above] {transaction}
+        Listeners.first() - [event OrderPlaced] {transaction}
+        Gateway.send() {transaction}
+        Listeners.onOrder() - [event OrderPlaced] {transaction}
+        Gateway.send() {transaction}
+        Listeners.later() - [event OrderPlaced, @Async] async task 2
+        Gateway.send() task 2
+        Listeners.onCommit() - [event OrderPlaced after commit]
+        Gateway.send()
+        OldListener.onApplicationEvent() - [event OldEvent] {transaction}
+        Gateway.send() {transaction}
+        ends transaction
+        """;
+    check("what Spring adds", expected, text(panel).split("\n", 2)[1]);
+    picture(panel, "shop.png");
+
+    var paths = show("shop.Gateway", "send", "callseq.ShowCallers");
+    edt(() -> { field(paths, JSpinner.class).setValue(5); return null; });
+    await(paths, "OrderController.place() [POST /orders/{id}]");
+    has(paths, "Listeners.onCommit() - [event OrderPlaced after commit]\nGateway.send() [target]\n");
+    has(paths, "Reports.nightly() [@Scheduled]\n");
+    hasNot(paths, "BrokenPayments");
+    java.nio.file.Files.writeString(output.resolve("shop-paths.txt"), text(paths));
+    picture(paths, "shop-paths.png");
+
+    var listener = show("shop.Listeners", "onCommit", "callseq.ShowCallers");
+    has(listener, "DefaultOrders.place() - [@Transactional]\n");
+    has(listener, "Listeners.onCommit() [event OrderPlaced after commit] [target]\n");
+
+    var report = show("shop.Reports", "nightly");
+    has(report, "Reports.nightly() [@Scheduled]\nopt when the lambda is run\n"
+        + "Gateway.send() {transaction}\n");
+    has(report, "Mail.send() - [@Async ignored: not a bean]\n");
+  }
+
   private void testSpring() throws Exception {
     long begin = System.nanoTime();
     var panel = show("org.springframework.context.support.AbstractApplicationContext", "refresh");
@@ -613,7 +679,8 @@ public final class TestStarter implements ApplicationStarter {
               case "OPEN" -> " -";
               case "CLOSED" -> " +";
               default -> "";
-            }).append(note.isEmpty() ? "" : " [" + note + "]")
+            }).append(((List<?>) values.get("marks")).isEmpty() ? "" : " " + values.get("marks"))
+            .append(note.isEmpty() ? "" : " [" + note + "]")
             .append(values.get("async").equals(true) ? " async" : "").append(context(values)).append('\n');
       }
       case "Fragment" -> lines.append(values.get("kind")).append(' ');

@@ -21,10 +21,13 @@ final class CallerFinder {
   private final Map<PsiMethod, Set<PsiMethod>> callers = new LinkedHashMap<>();
   private final Set<PsiMethod> unexplored = new HashSet<>();
   private final PsiMethod goal;
+  private final Spring spring;
 
   /** Relevant selects the project's own methods, which are the only ones to report. */
-  CallerFinder(PsiMethod goal, int levels, SearchScope scope, Predicate<PsiMethod> relevant) {
+  CallerFinder(PsiMethod goal, int levels, SearchScope scope, Spring spring,
+      Predicate<PsiMethod> relevant) {
     this.goal = goal;
+    this.spring = spring;
     this.scope = scope;
     this.relevant = relevant;
     var frontier = List.of(goal);
@@ -99,7 +102,7 @@ final class CallerFinder {
     var declarations = new LinkedHashSet<PsiMethod>();
     addDeclarations(method, declarations);
     for (var declaration : declarations) {
-      if (relevant.test(declaration)) {
+      if (relevant.test(declaration) || isBeanService(method, declaration)) {
         for (var reference : MethodReferencesSearch.search(declaration, scope, true).findAll()) {
           var element = reference.getElement();
           if (declarations.contains(called(element))) addUsers(element, found, new HashSet<>());
@@ -114,8 +117,17 @@ final class CallerFinder {
         }
       }
     }
+    for (var publication : spring.publications(method)) {
+      addUsers(publication, found, new HashSet<>());
+    }
     found.remove(method);
     return found;
+  }
+
+  /** Whether a bean implements the method of a library's interface, through which it is called. */
+  private boolean isBeanService(PsiMethod method, PsiMethod declaration) {
+    return spring.isBean(method.getContainingClass())
+        && !String.valueOf(declaration.getContainingClass().getQualifiedName()).startsWith("java.");
   }
 
   /** Collects a method and those that it overrides, any of which a call may name. */

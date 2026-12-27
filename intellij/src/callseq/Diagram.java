@@ -11,8 +11,16 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
 
   sealed interface Item {}
 
-  /** A lock that is held; the key tells apart locks of the same name. */
-  record HeldLock(String key, String name) {}
+  /** A lock that is held, or a transaction; the key tells apart locks of the same name. */
+  record HeldLock(String key, String name, boolean isTransaction) {
+    HeldLock(String key, String name) {
+      this(key, name, false);
+    }
+
+    String description() {
+      return (isTransaction ? "in a " : "holding ") + name;
+    }
+  }
 
   /** The locks held at some point, and the task it runs in; the calling thread's is empty. */
   record Context(List<HeldLock> locks, Task task) {}
@@ -20,19 +28,24 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
   /** Work that was handed over to run on another thread. */
   record Task(int number, String name) {}
 
-  /** An arrow from one lifeline to another, with the calls that the method goes on to make. */
-  record Call(int from, int to, String className, String methodName, String note, boolean async,
+  /**
+   * An arrow from one lifeline to another, with the calls that the method goes on to make. Marks
+   * tell what a framework does about the call.
+   */
+  record Call(int from, int to, String className, String methodName, String note, List<String> marks,
+      boolean async,
       SmartPsiElementPointer<PsiElement> target, SmartPsiElementPointer<PsiElement> site,
       List<Implementation> implementations, String path, Fold fold,
       Context context, List<Item> body)
       implements Item {
     Call withNote(String other) {
-      return new Call(from, to, className, methodName, other, async, target, site,
+      return new Call(from, to, className, methodName, other, marks, async, target, site,
           implementations, path, fold, context, body);
     }
 
     String label() {
       return methodName + (methodName.startsWith("lambda") ? "" : "()")
+          + (marks.isEmpty() ? "" : " [" + String.join(", ", marks) + "]")
           + (note.isEmpty() ? "" : " [" + note + "]");
     }
   }
@@ -51,7 +64,8 @@ record Diagram(List<String> lifelines, List<Item> items, int calls,
   /** A lock being taken or released. */
   record LockChange(int lane, HeldLock lock, boolean taken, Context context) implements Item {
     String text() {
-      return (taken ? "locks " : "unlocks ") + lock.name();
+      return (lock.isTransaction() ? taken ? "begins " : "ends " : taken ? "locks " : "unlocks ")
+          + lock.name();
     }
   }
 

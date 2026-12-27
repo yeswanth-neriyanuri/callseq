@@ -209,7 +209,9 @@ final class DiagramView extends JComponent {
   /** What the colors stand for: each lock that is held and each task, in order of appearance. */
   Map<String, Color> legend() {
     var legend = new LinkedHashMap<String, Color>();
-    lockColors.keySet().forEach(lock -> legend.putIfAbsent("Holding " + lock.name(), tint(List.of(lock))));
+    lockColors.keySet().forEach(lock -> legend.putIfAbsent(
+        lock.description().substring(0, 1).toUpperCase(Locale.ROOT) + lock.description().substring(1),
+        tint(List.of(lock))));
     taskColors.forEach((task, color) -> legend.put("Task " + task.number() + ": " + task.name(), color));
     return legend;
   }
@@ -378,8 +380,8 @@ final class DiagramView extends JComponent {
     if (call == null) return null;
     var tip = call.className() + "." + call.methodName() + (call.async() ? " (as a task)" : "");
     if (!contexts) return tip;
-    var locks = call.context().locks().stream().map(HeldLock::name).distinct().toList();
-    if (!locks.isEmpty()) tip += ", holding " + String.join(" and ", locks);
+    var locks = call.context().locks().stream().map(HeldLock::description).distinct().toList();
+    if (!locks.isEmpty()) tip += ", " + String.join(" and ", locks);
     if (call.context().task() != null) tip += ", in task " + call.context().task().number();
     return tip;
   }

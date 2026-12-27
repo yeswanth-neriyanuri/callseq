@@ -45,6 +45,7 @@ final class Analyzer {
   private PsiMethod goal;
   private Set<PsiMethod> leading;
   private boolean includeTests;
+  private Spring spring;
   private boolean truncated;
   private int calls;
   private int tasks;
@@ -64,7 +65,8 @@ final class Analyzer {
 
   Diagram analyze(PsiMethod start) {
     includeTests = isTest(start);
-    var root = call(0, new Code(start, Map.of()), start, start, 0, false, "",
+    spring = new Spring(project, includeTests);
+    var root = call(0, new Code(start, Map.of()), start, start, 0, false, null, "",
         new Context(List.of(), null));
     return diagram(List.of(root));
   }
@@ -72,7 +74,8 @@ final class Analyzer {
   /** Draws every path to a method from up to the maximum depth of calls away. */
   Diagram analyzeCallers(PsiMethod target) {
     includeTests = isTest(target);
-    var finder = new CallerFinder(target, maxDepth, GlobalSearchScope.projectScope(project),
+    spring = new Spring(project, includeTests);
+    var finder = new CallerFinder(target, maxDepth, GlobalSearchScope.projectScope(project), spring,
         m -> isSource(m) && (includeTests || !isTest(m)));
     goal = target;
     leading = finder.methods();
@@ -80,7 +83,7 @@ final class Analyzer {
     var paths = new ArrayList<Item>();
     for (var start : finder.starts()) {
       if (excluded.test(ownerAndName(start))) continue;
-      var call = call(0, new Code(start, Map.of()), start, start, 0, false,
+      var call = call(0, new Code(start, Map.of()), start, start, 0, false, null,
           ownerAndName(start) + start.getTextOffset(), new Context(List.of(), null));
       if (call.body().isEmpty() && !start.equals(target)) continue;
       paths.add(finder.hasMoreCallers(start) ? call.withNote("has callers, raise levels") : call);
@@ -95,12 +98,14 @@ final class Analyzer {
     return new Diagram(names, items, calls, unresolved, truncated);
   }
 
-  /** The declared method is the one named at the call, or null for a lambda. */
+  /** The declared method is the one named at the call, or null for a lambda. The mark may be null. */
   private Call call(int from, Code code, PsiMethod declared, PsiElement site, int depth,
-      boolean async, String path, Context context) {
+      boolean async, String mark, String path, Context context) {
     ProgressManager.checkCanceled();
     var element = code.element();
-    var owner = ownerOf(element);
+    var repository = spring.repositoryOf(site);
+    boolean generated = repository != null && element.equals(declared) && element.getBody() == null;
+    var owner = generated ? repository : ownerOf(element);
     int to = lifelines.computeIfAbsent(owner, c -> lifelines.size() + 1);
     // A path is drawn in full, once
     int remaining = (leading != null) ? 1 : Math.max(0, maxDepth - depth - 1);
@@ -108,11 +113,35 @@ final class Analyzer {
     calls++;
     ran.add(element);
 
+    var marks = new ArrayList<String>();
+    if (depth == 0 && element instanceof PsiMethod method && spring.trigger(method) != null) {
+      marks.add(spring.trigger(method));
+    }
+    if (mark != null) marks.add(mark);
+    var inside = context;
+    HeldLock begun = null;
+    if (element instanceof PsiMethod method) {
+      var bypass = (depth == 0) ? Spring.bypass(method, null, site)
+          : Spring.bypass(method, declared, site);
+      marks.addAll(spring.marks(method, bypass, inTransaction(context)));
+      var transaction = (bypass == null) ? spring.transaction(method) : Spring.Transaction.UNCHANGED;
+      if (transaction == Spring.Transaction.NONE || transaction == Spring.Transaction.NEW) {
+        inside = outsideTransaction(context);
+      }
+      if (transaction == Spring.Transaction.NEW
+          || (transaction == Spring.Transaction.REQUIRED && !inTransaction(context))) {
+        begun = inTransaction(context) ? NEW_TRANSACTION : TRANSACTION;
+        inside = plus(inside, begun);
+      }
+    }
+
     var note = "";
     var fold = Fold.NONE;
     List<Item> body = List.of();
     if (element.equals(goal)) {
       note = "target";
+    } else if (generated) {
+      note = "by Spring Data";
     } else if (element instanceof PsiMethod method && isAbstract(method)) {
       note = others.size() + (others.size() == 1 ? " implementation" : " implementations");
     } else if (stack.contains(element)) {
@@ -124,9 +153,13 @@ final class Analyzer {
       boolean repeated = expanded.getOrDefault(code, -1) >= remaining;
       if (depth == 0 || folds.getOrDefault(path, remaining > 0 && !repeated)) {
         expanded.merge(code, remaining, Math::max);
-        body = scan(code, to, depth, false, path, context);
+        body = scan(code, to, depth, false, path, inside);
+        if (begun != null && body.stream().anyMatch(Analyzer::hasCall)) {
+          body = Stream.of(List.of(new LockChange(to, begun, true, inside)), body,
+              List.of(new LockChange(to, begun, false, inside))).<Item>flatMap(List::stream).toList();
+        }
         fold = (body.isEmpty() || depth == 0) ? Fold.NONE : Fold.OPEN;
-      } else if (!scan(code, to, depth, true, path, context).isEmpty()) {
+      } else if (!scan(code, to, depth, true, path, inside).isEmpty()) {
         fold = Fold.CLOSED;
         if (repeated && !folds.containsKey(path)) note = "shown above";
       }
@@ -136,7 +169,7 @@ final class Analyzer {
     }
 
     var pointers = SmartPointerManager.getInstance(project);
-    return new Call(from, to, nameOf(owner), nameOf(element), note, async,
+    return new Call(from, to, nameOf(owner), nameOf(element), note, List.copyOf(marks), async,
         pointers.createSmartPsiElementPointer((PsiElement) element),
         pointers.createSmartPsiElementPointer(site),
         others.stream().map(PsiMethod::getContainingClass)
@@ -158,6 +191,19 @@ final class Analyzer {
     } finally {
       stack.pop();
     }
+  }
+
+  private static final HeldLock TRANSACTION = new HeldLock("transaction", "transaction", true);
+  private static final HeldLock NEW_TRANSACTION =
+      new HeldLock("new transaction", "new transaction", true);
+
+  private static boolean inTransaction(Context context) {
+    return context.locks().stream().anyMatch(HeldLock::isTransaction);
+  }
+
+  private static Context outsideTransaction(Context context) {
+    return new Context(context.locks().stream().filter(l -> !l.isTransaction()).toList(),
+        context.task());
   }
 
   private static List<Item> prune(List<Item> items) {
@@ -275,18 +321,23 @@ final class Analyzer {
 
     /** Draws a call to a body, and returns it unless hidden; a probe only leaves a mark. */
     Call emit(Code target, PsiMethod declared, PsiElement site, boolean async) {
+      return emit(target, declared, site, async, null);
+    }
+
+    /** The mark says why this body is the one that is reached, if that needs saying. */
+    Call emit(Code target, PsiMethod declared, PsiElement site, boolean async, String mark) {
       if (leading != null) {
         var candidates = leadingTargets(target, declared);
         if (candidates.size() > 1) {
           for (var candidate : candidates) {
             fragment("opt", "if it is " + nameOf(ownerOf(candidate.element())),
-                () -> draw(candidate, declared, site, async));
+                () -> draw(candidate, declared, site, async, mark));
           }
           return null;
         }
-        return candidates.isEmpty() ? null : draw(candidates.get(0), declared, site, async);
+        return candidates.isEmpty() ? null : draw(candidates.get(0), declared, site, async, mark);
       }
-      return isHidden(target.element()) ? null : draw(target, declared, site, async);
+      return isHidden(target.element()) ? null : draw(target, declared, site, async, mark);
     }
 
     boolean leads(Code function) {
@@ -311,16 +362,18 @@ final class Analyzer {
               .map(target.functions()::get).toList())).toList();
     }
 
-    Call draw(Code target, PsiMethod declared, PsiElement site, boolean async) {
+    Call draw(Code target, PsiMethod declared, PsiElement site, boolean handedOver, String mark) {
       if (probe) {
         out.add(new Fragment("", List.of()));
         return null;
       }
+      boolean async = handedOver || (target.element() instanceof PsiMethod method
+          && spring.isAsync(method) && Spring.bypass(method, declared, site) == null);
       var callContext = async ? newTask(ownerAndName(target.element())) : context;
       int offset = site.getTextRange().getEndOffset()
           - code.element().getTextRange().getStartOffset();
-      var call = call(self, target, declared, site, depth + 1, async,
-          path + "/" + offset + ":" + nameOf(target.element()), callContext);
+      var call = call(self, target, declared, site, depth + 1, async, mark,
+          path + "/" + offset + ":" + ownerAndName(target.element()), callContext);
       if (leading != null && call.body().isEmpty() && call.fold() == Fold.NONE
           && !target.element().equals(goal)) {
         expanded.remove(target); // it was not drawn, so must not be called shown above
@@ -546,10 +599,22 @@ final class Analyzer {
         functions.add((found == null || leading == null) ? found
             : found.stream().filter(this::leads).toList());
       }
-      boolean source = isSource(method);
+      var pick = pick(site, method);
+      var repository = spring.repositoryOf(site);
+      boolean generated = pick == null && repository != null && leading == null && !isSource(method)
+          && !excluded.test(nameOf(repository) + "." + method.getName());
+      boolean source = pick != null || generated || isSource(method);
       var before = ran;
       ran = new HashSet<>();
-      var call = source ? emit(resolve(method, functions), method, site, false) : null;
+      Call call = null;
+      if (pick != null) {
+        // When looking for paths, no other class's method will do
+        call = emit(resolveTo(pick.method(), functions), (leading == null) ? method : null, site,
+            false, implementations(method).size() > 1 ? "bean: " + pick.reason() : null);
+      } else if (source) {
+        call = emit(resolve(method, functions), method, site, false);
+      }
+      if (spring.publishes(method) && arguments.length > 0) publish(arguments[0], site);
       boolean drawnAbove = call != null
           && (call.note().equals("shown above") || call.note().equals("recursive"));
       for (int i = 0; i < arguments.length; i++) {
@@ -579,8 +644,35 @@ final class Analyzer {
       ran.addAll(before);
     }
 
+    /** The bean that Spring injected to be called here, unless the user chose a class. */
+    Spring.Pick pick(PsiElement site, PsiMethod method) {
+      if (!(site instanceof PsiMethodCallExpression expression)
+          || !PsiUtil.canBeOverridden(method)) return null;
+      var pick = spring.pick(expression.getMethodExpression().getQualifierExpression(), method,
+          Analyzer.this::assignedTo);
+      return (pick == null || !isSource(pick.method())
+          || chosen.stream().anyMatch(type -> InheritanceUtil.isInheritorOrSelf(type,
+              method.getContainingClass(), true))) ? null : pick;
+    }
+
+    /** Draws the listeners of an event, which is a call to each of them. */
+    void publish(PsiExpression event, PsiElement site) {
+      var type = PsiUtil.resolveClassInClassTypeOnly(event.getType());
+      for (var listener : spring.listeners(event)) {
+        var phase = Spring.phase(listener);
+        boolean within = phase == null || phase.equals("before commit");
+        var mark = "event" + ((type == null) ? "" : " " + nameOf(type))
+            + ((phase == null) ? "" : " " + phase);
+        within(within ? context : outsideTransaction(context),
+            () -> emit(new Code(listener, Map.of()), null, site, false, mark));
+      }
+    }
+
     /** The map runs the function given to compute and the like while it has the entry locked. */
     Context runBy(PsiMethod method, PsiElement site) {
+      if (Spring.runsInTransaction(method)) {
+        return inTransaction(context) ? context : plus(context, TRANSACTION);
+      }
       var qualifier = (site instanceof PsiMethodCallExpression call)
           ? call.getMethodExpression().getQualifierExpression() : null;
       return (qualifier != null && Set.of("compute", "computeIfAbsent", "computeIfPresent", "merge")
