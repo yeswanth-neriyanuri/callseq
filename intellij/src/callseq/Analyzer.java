@@ -199,8 +199,8 @@ final class Analyzer {
     var pointers = SmartPointerManager.getInstance(project);
     return new Call(from, to, nameOf(owner), nameOf(element),
         Signature.arguments(site, element, element instanceof PsiMethod && declared != null), note, List.copyOf(marks), async,
-        pointers.createSmartPsiElementPointer((PsiElement) element),
-        pointers.createSmartPsiElementPointer(site),
+        pointers.createSmartPsiElementPointer(Kotlin.declaration(element)),
+        pointers.createSmartPsiElementPointer(Kotlin.declaration(site)),
         others.stream().map(PsiMethod::getContainingClass)
             .filter(c -> c.getQualifiedName() != null)
             .map(c -> new Implementation(c.getQualifiedName(), nameOf(c)))
@@ -436,6 +436,10 @@ final class Analyzer {
     }
 
     void visitBody() {
+      if (code.element() instanceof PsiMethod method && Kotlin.is(method)) {
+        Kotlin.read(method, exiting, new KotlinDrawing());
+        return;
+      }
       var body = code.element().getBody();
       if (code.element() instanceof PsiMethod method
           && method.hasModifierProperty(PsiModifier.SYNCHRONIZED)) {
@@ -443,6 +447,64 @@ final class Analyzer {
             method.hasModifierProperty(PsiModifier.STATIC)), method, () -> visit(body));
       } else {
         visit(body);
+      }
+    }
+
+    /** Draws a Kotlin function in the same way as a method. */
+    final class KotlinDrawing implements Kotlin.Drawing {
+      @Override public void fragment(String kind, String label, Runnable action) {
+        BodyScanner.this.fragment(kind, label, action);
+      }
+
+      @Override public void branches(String condition, Runnable then, Runnable otherwise) {
+        BodyScanner.this.branches(condition, then, otherwise);
+      }
+
+      @Override public void exit(String label, boolean loopOnly) {
+        BodyScanner.this.exit(label, loopOnly);
+      }
+
+      @Override public void repeated(Runnable action) {
+        BodyScanner.this.repeated(action);
+      }
+
+      @Override public void task(Runnable action) {
+        within(newTask("lambda in " + nameOf(code.element())), action);
+      }
+
+      @Override public void holding(HeldLock lock, PsiElement site, Runnable action) {
+        BodyScanner.this.holding(lock, site, action);
+      }
+
+      @Override public void lock(HeldLock lock, boolean taken, PsiElement site) {
+        if (taken) take(lock, site);
+        else release(lock);
+      }
+
+      @Override public void use(String kind, String name, PsiField field) {
+        if (isState(field)) BodyScanner.this.use(kind, name, field);
+      }
+
+      @Override public boolean call(PsiMethod called, PsiElement site, boolean asReference) {
+        var method = followed(called);
+        if (!isSource(method)) {
+          if (path != null && waits(called)) {
+            warnings.waiting(ownerAndName(called) + "()", context.locks(), path, site);
+          }
+          return false;
+        }
+        Runnable draw = () -> emit(resolve(method, null), method, site, false);
+        if (asReference) BodyScanner.this.fragment("opt", "when the method reference is run", draw);
+        else draw.run();
+        return true;
+      }
+
+      @Override public boolean isTask(PsiMethod method, int parameter) {
+        return Analyzer.isTask(method, functionType(method, parameter));
+      }
+
+      @Override public void unresolved(PsiElement site) {
+        if (!probe) unresolved.add(shorten(site));
       }
     }
 
@@ -666,7 +728,7 @@ final class Analyzer {
         visit(expression.getArgumentList());
         var name = method.getName();
         use(name.matches("get(Plain|Opaque|Acquire)?|(int|long)Value|sum") ? "reads"
-            : name.matches("(lazyS|s)et.*") ? "writes" : "updates", reference, field);
+            : name.matches("(lazyS|s)et.*") ? "writes" : "updates", shorten(reference, 30), field);
         return;
       }
       if (qualifier != null && method != null
@@ -845,11 +907,11 @@ final class Analyzer {
     }
 
     /** The field is named as in the code, which tells whose it is. */
-    void use(String kind, PsiReferenceExpression reference, PsiField field) {
+    void use(String kind, String name, PsiField field) {
       // Beside the paths to a method, they would only be in the way
       if (!fields || leading != null) return;
       var access = new Access(kind, (field.hasModifierProperty(PsiModifier.VOLATILE) ? "volatile " : "")
-          + shorten(reference, 30).replaceFirst("^this\\.", ""));
+          + name.replaceFirst("^this\\.", ""));
       if (!out.isEmpty() && out.get(out.size() - 1) instanceof FieldUse last
           && last.context().equals(context)) {
         out.set(out.size() - 1, new FieldUse(self,
@@ -864,7 +926,7 @@ final class Analyzer {
       if (fields && expression.resolve() instanceof PsiField field && isState(field)) {
         boolean written = PsiUtil.isAccessedForWriting(expression);
         use(!written ? "reads" : PsiUtil.isAccessedForReading(expression) ? "updates" : "writes",
-            expression, field);
+            shorten(expression, 30), field);
       }
     }
 
@@ -1074,7 +1136,7 @@ final class Analyzer {
       var found = InheritanceUtil.isInheritorOrSelf(type, declared.getContainingClass(), true)
           ? MethodSignatureUtil.findMethodBySuperMethod(type, declared, true) : null;
       if (found != null) found = followed(found);
-      if (found != null && found.getBody() != null) return found;
+      if (found != null && Kotlin.hasBody(found)) return found;
     }
     if (isAbstract(method)) {
       var candidates = implementations(method);
@@ -1118,7 +1180,7 @@ final class Analyzer {
     var type = PsiUtil.resolveClassInClassTypeOnly(value.getType());
     if (type != null && InheritanceUtil.isInheritorOrSelf(type, sam.getContainingClass(), true)) {
       var method = MethodSignatureUtil.findMethodBySuperMethod(type, sam, true);
-      if (method != null && method.getBody() != null && isSource(method)) {
+      if (method != null && Kotlin.hasBody(method) && isSource(method)) {
         return List.of(new Code(method, Map.of()));
       }
     }
@@ -1350,7 +1412,7 @@ final class Analyzer {
   }
 
   /** The monitor of an object, which is another lock than the object may itself be. */
-  private static HeldLock monitor(HeldLock lock) {
+  static HeldLock monitor(HeldLock lock) {
     return new HeldLock("monitor of " + lock.key(), lock.name(), lock.mode());
   }
 
@@ -1426,7 +1488,7 @@ final class Analyzer {
           : GlobalSearchScope.projectScope(project);
       known = OverridingMethodsSearch.search(declared, scope, true)
           .findAll().stream().map(m -> declared != method ? followed(m) : m)
-          .filter(m -> m.getBody() != null && (includeTests || !isTest(m))).toList();
+          .filter(m -> Kotlin.hasBody(m) && (includeTests || !isTest(m))).toList();
       overriders.put(method, known);
     }
     return known;
@@ -1446,6 +1508,7 @@ final class Analyzer {
 
   /** Whether only overriders do the work: no body, or a placeholder one that just throws. */
   private boolean isAbstract(PsiMethod method) {
+    if (Kotlin.is(method)) return method.hasModifierProperty(PsiModifier.ABSTRACT);
     var body = method.getBody();
     return body == null || (body.getStatementCount() == 1
         && body.getStatements()[0] instanceof PsiThrowStatement
@@ -1488,6 +1551,7 @@ final class Analyzer {
 
   /** A body of at most one statement that calls nothing: getters, setters, constants, no-ops. */
   private static boolean isTrivial(PsiParameterListOwner element) {
+    if (element instanceof PsiMethod method && Kotlin.is(method)) return Kotlin.isTrivial(method);
     var body = element.getBody();
     if (body == null) return true;
     long statements = !(body instanceof PsiCodeBlock block) ? 1 : Arrays.stream(block.getStatements())

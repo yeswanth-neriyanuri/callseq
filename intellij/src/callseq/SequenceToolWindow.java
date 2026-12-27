@@ -12,7 +12,7 @@ public final class SequenceToolWindow implements ToolWindowFactory, DumbAware {
 
   @Override public void createToolWindowContent(Project project, ToolWindow window) {
     if (window instanceof ToolWindowEx ex && ex.getEmptyText() != null) {
-      ex.getEmptyText().setText("Right-click a Java method and choose Show Call Sequence");
+      ex.getEmptyText().setText("Right-click a method and choose Show Call Sequence");
     }
   }
 

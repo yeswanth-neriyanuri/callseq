@@ -141,6 +141,7 @@ final class CallerFinder {
    * another class's override, which this tells apart, and mentions in Javadoc, which call nothing.
    */
   private static PsiElement called(PsiElement element) {
+    if (Kotlin.is(element)) return Kotlin.called(element);
     if (element instanceof PsiMethodReferenceExpression reference) return reference.resolve();
     if (element.getParent() instanceof PsiAnonymousClass type
         && type.getParent() instanceof PsiNewExpression created) return created.resolveMethod();
@@ -163,6 +164,11 @@ final class CallerFinder {
         }
         if (users.size() > before) return;
       }
+    }
+    if (Kotlin.is(expression)) {
+      var method = Kotlin.methodAround(expression);
+      if (method != null && relevant.test(method)) users.add(method);
+      return;
     }
     var around = PsiTreeUtil.getParentOfType(expression, PsiLambdaExpression.class,
         PsiMethod.class, PsiClass.class);

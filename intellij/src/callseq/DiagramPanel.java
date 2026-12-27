@@ -517,7 +517,7 @@ final class DiagramPanel extends JPanel implements Disposable {
       }
     }
     int levels = page.depth;
-    var start = page.start;
+    var drawn = page;
     boolean callers = page.callers;
     boolean fields = isOn(Option.FIELDS);
     var follow = new Analyzer.Follow(isOn(Option.LIBRARIES), isOn(Option.JDK));
@@ -526,7 +526,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     var toggled = Map.copyOf(page.folds);
     status.setText("Reading the code…");
     ReadAction.nonBlocking(() -> {
-          var method = start.getElement();
+          var method = drawn.start();
           if (method == null) return Optional.<Diagram>empty();
           var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow);
           return Optional.of(callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method));
@@ -767,8 +767,8 @@ final class DiagramPanel extends JPanel implements Disposable {
     var menu = new JBPopupMenu();
     item(menu, "Go to Method", () -> open(call.target(), true));
     item(menu, "Go to Where It Is Called", () -> open(call.site(), true));
-    if (ReadAction.computeBlocking(call.target()::getElement) instanceof PsiMethod method
-        && ReadAction.computeBlocking(method::getBody) != null) {
+    var method = ReadAction.computeBlocking(() -> Kotlin.method(call.target().getElement()));
+    if (method != null && ReadAction.computeBlocking(() -> Kotlin.hasBody(method))) {
       item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
       item(menu, "Paths to Here", () -> SequenceToolWindow.open(project, method, true));
       item(menu, "Go into It in This Tab", () -> visit(new Page(method, false)));
@@ -820,8 +820,8 @@ final class DiagramPanel extends JPanel implements Disposable {
   /** Where an element is, by its name if it has one, or null if it no longer exists. */
   private static TextRange rangeOf(SmartPsiElementPointer<? extends PsiElement> pointer) {
     var element = pointer.getElement();
-    if (element instanceof PsiMethod method && method.getNameIdentifier() != null) {
-      element = method.getNameIdentifier();
+    if (element instanceof PsiNameIdentifierOwner named && named.getNameIdentifier() != null) {
+      element = named.getNameIdentifier();
     }
     return (element == null) ? null : element.getTextRange();
   }

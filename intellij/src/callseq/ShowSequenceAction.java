@@ -27,16 +27,16 @@ public class ShowSequenceAction extends AnAction {
   }
 
   private static PsiMethod findMethod(AnActionEvent event) {
-    var method = (event.getData(CommonDataKeys.PSI_ELEMENT) instanceof PsiMethod target)
-        ? target : null;
+    var method = Kotlin.method(event.getData(CommonDataKeys.PSI_ELEMENT));
     var editor = event.getData(CommonDataKeys.EDITOR);
     var file = event.getData(CommonDataKeys.PSI_FILE);
     if (method == null && editor != null && file != null) {
       var element = file.findElementAt(editor.getCaretModel().getOffset());
-      method = PsiTreeUtil.getParentOfType(element, PsiMethod.class);
+      method = Kotlin.is(file) ? (element == null) ? null : Kotlin.methodAround(element)
+          : PsiTreeUtil.getParentOfType(element, PsiMethod.class);
     }
     // Library classes have no bodies to read, and an abstract method calls nothing
-    return (method != null && method.getContainingClass() != null && method.getBody() != null)
+    return (method != null && method.getContainingClass() != null && Kotlin.hasBody(method))
         ? method : null;
   }
 }

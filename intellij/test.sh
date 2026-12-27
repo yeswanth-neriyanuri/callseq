@@ -61,7 +61,8 @@ tx=$spring/spring-tx/src/main/java/org/springframework/transaction
   "$tx/event/TransactionalEventListener.java" "$tx/support/TransactionTemplate.java" 2>"$box/library.log" \
   || { cat "$box/library.log"; exit 1; }
 
-drive "$app" app "$(root "$(pwd)/test/spring")" "<root url=\"file://$box/library\"/>
+drive "$app" app "$(root "$(pwd)/test/spring") $(root "$(pwd)/test/kotlin")" "$(library "$(jar 'kotlin-stdlib-2*.jar')")
+<root url=\"file://$box/library\"/>
 $(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" \
   "<root url=\"file://$spring/spring-tx/src/main/java\"/>" > "$box/app.log" & pid=$!
 status=0

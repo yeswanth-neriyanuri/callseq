@@ -16,7 +16,8 @@ final class Signature {
   /** What a call passes, as written there, or the parameter names if it is not called by name. */
   static String arguments(PsiElement site, PsiParameterListOwner target, boolean named) {
     var list = (named && site instanceof PsiCall call) ? call.getArgumentList() : null;
-    var parts = (list != null)
+    var written = (named && Kotlin.is(site)) ? Kotlin.arguments(site) : null;
+    var parts = (written != null) ? written : (list != null)
         ? Arrays.stream(list.getExpressions()).map(Signature::shorten).toList()
         : Arrays.stream(target.getParameterList().getParameters()).map(PsiParameter::getName).toList();
     var text = String.join(", ", parts);
@@ -31,6 +32,7 @@ final class Signature {
 
   /** The parameter and return types, then what the Javadoc starts with, as HTML. */
   static String describe(PsiElement element) {
+    if (Kotlin.is(element)) return escape(Kotlin.header(element));
     if (!(element instanceof PsiMethod method)) return "";
     var text = new StringBuilder("(").append(Arrays.stream(method.getParameterList().getParameters())
         .map(p -> escape(p.getType().getPresentableText()) + " " + p.getName())

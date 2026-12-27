@@ -1,5 +1,6 @@
 package callseq;
 
+import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiMethod;
 import com.intellij.psi.SmartPointerManager;
 import com.intellij.psi.SmartPsiElementPointer;
@@ -11,7 +12,7 @@ final class Page {
   static final int DEFAULT_DEPTH = 4;
   static final int DEFAULT_LEVELS = 3;
 
-  final SmartPsiElementPointer<PsiMethod> start;
+  private final SmartPsiElementPointer<PsiElement> start;
   /** Whether it is of the paths to the method, instead of the calls that it makes. */
   final boolean callers;
   final String title;
@@ -25,10 +26,15 @@ final class Page {
   Point position;
 
   Page(PsiMethod method, boolean callers) {
-    this.start = SmartPointerManager.createPointer(method);
+    this.start = SmartPointerManager.createPointer(Kotlin.declaration(method));
     this.callers = callers;
     this.depth = callers ? DEFAULT_LEVELS : DEFAULT_DEPTH;
     this.title = (callers ? "Paths to " : "")
         + (method.isConstructor() ? "new " + method.getName() : Analyzer.ownerAndName(method));
+  }
+
+  /** The method that it starts from, or that its paths lead to; null if that no longer exists. */
+  PsiMethod start() {
+    return Kotlin.method(start.getElement());
   }
 }

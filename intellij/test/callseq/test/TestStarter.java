@@ -68,6 +68,7 @@ public final class TestStarter implements ApplicationStarter {
       testHistory();
       testCaret();
       testLibraries();
+      testKotlin();
       return;
     }
     testSample();
@@ -448,6 +449,64 @@ public final class TestStarter implements ApplicationStarter {
     has(tasks, "Job.run() -");
     menuItem(work, "optionsMenu", "Follow into the JDK");
     awaitGone(work, "PrintStream.println()");
+  }
+
+  private void testKotlin() throws Exception {
+    var panel = show("mix.Shelf", "put");
+    java.nio.file.Files.writeString(output.resolve("kotlin.txt"), text(panel));
+    var expected = """
+        Shelf.put()
+        exit name == null -> put returns -1
+        alt known.isEmpty()
+        Shelf.step()
+        else
+        Shelf.step()
+        locks lock
+        Shelf.step() {lock}
+        unlocks lock
+        locks this Shelf
+        Shelf.step() {this Shelf}
+        unlocks this Shelf
+        opt box != null
+        Box.open() -
+        Shelf.step()
+        Sticker.print()
+        ShelfKt.shout()
+        loop each letter in known
+        Shelf.step()
+        opt case 1
+        Shelf.step()
+        opt else
+        Shelf.step()
+        opt when the task is run
+        Shelf.step() task 1
+        opt when the task is run
+        Shelf.step() task 2
+        loop each in listOf(1, 2)
+        Shelf.step()
+        ShelfKt.shout()
+        Shelf.getSize() -
+        Shelf.step()
+        """;
+    check("Kotlin", expected, text(panel).split("\n", 2)[1]);
+    check("Kotlin arguments", true, labels(panel, true).containsAll(List.of("put(name)", "step(3)", "print(2)")));
+    picture(panel, "kotlin.png");
+    edt(() -> { click(panel, "Sticker.print()"); return null; });
+    check("a Kotlin function opens", "print", wordAtCaret());
+    var view = view(panel);
+    var at = find(view, "ShelfKt.shout()");
+    check("its tooltip", "<html><b>ShelfKt.shout</b>()", edt(() -> view.getToolTipText(new MouseEvent(
+        view, MouseEvent.MOUSE_MOVED, 0, 0, at.x, at.y, 0, false))));
+    menuItem(panel, "optionsMenu", "Show Reads and Writes of Fields");
+    await(panel, "updates count");
+    menuItem(panel, "optionsMenu", "Show Reads and Writes of Fields");
+    awaitGone(panel, "updates count");
+    edt(() -> { menu(panel, "Shelf.step()", "Paths to Here in This Tab"); return null; });
+    await(panel, "starting points");
+    java.nio.file.Files.writeString(output.resolve("kotlin-paths.txt"), text(panel));
+    has(panel, "Shelf.put()");
+    has(panel, "Box.open()");
+    has(panel, "Shelf.step() [target]");
   }
 
   private void testLibraries() throws Exception {
@@ -1205,14 +1264,18 @@ public final class TestStarter implements ApplicationStarter {
   private JComponent show(String type, String name, String actionId) throws Exception {
     var method = DumbService.getInstance(project).runReadActionInSmartMode(() -> Arrays.stream(JavaPsiFacade.getInstance(project)
         .findClass(type, GlobalSearchScope.projectScope(project)).findMethodsByName(name, false))
-        .filter(m -> m.getBody() != null).findFirst().orElseThrow());
+        .filter(m -> m.getBody() != null || m.getLanguage().getID().equals("kotlin")).findFirst()
+        .orElseThrow());
+    var place = ReadAction.computeBlocking(() -> method.getBody() != null ? method.getBody().getTextOffset()
+        : method.getNavigationElement().getTextRange().getEndOffset() - 1);
+    var file = ReadAction.computeBlocking(() -> method.getNavigationElement().getContainingFile());
     var panel = edt(() -> {
       var editor = FileEditorManager.getInstance(project).openTextEditor(new OpenFileDescriptor(
-          project, method.getContainingFile().getVirtualFile(), method.getBody().getTextOffset()),
+          project, file.getVirtualFile(), place),
           true);
       var context = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
           .add(CommonDataKeys.EDITOR, editor)
-          .add(CommonDataKeys.PSI_FILE, method.getContainingFile()).build();
+          .add(CommonDataKeys.PSI_FILE, file).build();
       var action = ActionManager.getInstance().getAction(actionId);
       var event = AnActionEvent.createEvent(action, context, null, "test", ActionUiKind.NONE, null);
       ReadAction.runBlocking(() -> action.update(event));
