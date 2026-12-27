@@ -71,7 +71,15 @@ rm "$versions/versions/Ledger.java"; cp test/versions/new/Shop.java test/version
 git add -A; git commit -qm new
 rm "$versions/versions/Cheque.java"; cp test/versions/new/Archive.java "$versions/versions"
 
-drive "$app" app "$(root "$versions") $(root "$(pwd)/test/spring") $(root "$(pwd)/test/kotlin")" "$(library "$(jar 'kotlin-stdlib-2*.jar')")
+# Real coverage and a real profile, of a program that runs for so many milliseconds
+mill=$app/mill; mkdir -p "$mill"
+"$jdk/bin/javac" -g -d "$mill" test/runs/runs/Mill.java
+"$jdk/bin/java" "-javaagent:$idea/Contents/lib/intellij.platform.coverage.agent.jar=$app/mill.ic false false false true runs\\..*" \
+  -cp "$mill" runs.Mill 1 > "$app/mill.log" 2>&1
+"$jdk/bin/java" "-XX:StartFlightRecording=filename=$app/mill.jfr,settings=profile" \
+  -cp "$mill" runs.Mill 3000 >> "$app/mill.log" 2>&1
+
+drive "$app" app "$(root "$versions") $(root "$(pwd)/test/runs") $(root "$(pwd)/test/spring") $(root "$(pwd)/test/kotlin")" "$(library "$(jar 'kotlin-stdlib-2*.jar')")
 <root url=\"file://$box/library\"/>
 $(for jar in $jars "$jspecify" "$annotations"; do library "$jar"; done)" \
   "<root url=\"file://$spring/spring-tx/src/main/java\"/>" > "$box/app.log" & pid=$!

@@ -279,7 +279,7 @@ final class DiagramView extends JComponent {
     var bounds = new Rectangle(left, y, extent, row);
     y += row;
     extendBand(bounds, call.context());
-    var color = threadColor(call.context());
+    var color = call.marks().contains(Runs.NOT_RUN) ? LINE : threadColor(call.context());
     arrows.add(new Arrow(call, y - pad, x1, x2, bounds, color));
     width = Math.max(width, bounds.x + bounds.width + 2 * pad);
     if (call.body().isEmpty()) return bounds;
@@ -675,7 +675,8 @@ final class DiagramView extends JComponent {
       label += button.width + half;
     }
     var fill = fill(arrow);
-    text(g, arrow.call().label(detailed), label, labelY, UIUtil.getLabelForeground(),
+    text(g, arrow.call().label(detailed), label, labelY,
+        arrow.call().marks().contains(Runs.NOT_RUN) ? UIUtil.getContextHelpForeground() : UIUtil.getLabelForeground(),
         (fill == null) ? backgroundAt(labelY) : fill);
   }
 

@@ -2,7 +2,11 @@ package callseq;
 
 import callseq.Diagram.*;
 import com.intellij.psi.util.PsiUtilCore;
+import com.intellij.openapi.util.Key;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.coverage.CoverageDataManager;
+import com.intellij.coverage.CoverageSuiteListener;
+import com.intellij.coverage.CoverageSuitesBundle;
 import com.intellij.icons.AllIcons;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
@@ -116,6 +120,9 @@ final class DiagramPanel extends JPanel implements Disposable {
   @SuppressWarnings("unused")
   private Revision compared;
   private String comparison = "";
+  /** The profile that the project's diagrams show the times of. */
+  private static final Key<Profile> PROFILE = Key.create("callseq.profile");
+  private String ran = "";
   private int requests;
   private boolean disposed;
 
@@ -126,6 +133,11 @@ final class DiagramPanel extends JPanel implements Disposable {
     this.titled = titled;
     this.page = page;
     preview = new Preview(project);
+    CoverageDataManager.getInstance(project).addSuiteListener(new CoverageSuiteListener() {
+      @Override public void coverageDataCalculated(CoverageSuitesBundle bundle) {
+        coverageChanged();
+      }
+    }, this);
     Disposer.register(this, preview);
     depth.setValue(page.depth);
 
@@ -308,6 +320,7 @@ final class DiagramPanel extends JPanel implements Disposable {
   /** What can be turned on and off for every diagram of the project. */
   private enum Option {
     ARGUMENTS("Show Arguments", true),
+    COVERAGE("Gray Out What Did Not Run, after Run with Coverage", true),
     FIELDS("Show Reads and Writes of Fields", false),
     LIBRARIES("Follow into Libraries with Attached Sources", false),
     JDK("Follow into the JDK", false),
@@ -336,7 +349,37 @@ final class DiagramPanel extends JPanel implements Disposable {
       item.addActionListener(e -> set(option, item.isSelected()));
       menu.add(item);
     }
+    menu.addSeparator();
+    item(menu, "Show Times from a Profile (.jfr)…", () -> {
+      var descriptor = com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+          .createSingleFileDescriptor("jfr").withTitle("Profile")
+          .withDescription("A Java Flight Recorder file, such as IntelliJ's profiler writes");
+      var file = com.intellij.openapi.fileChooser.FileChooser.chooseFile(descriptor, project, null);
+      if (file != null) readProfile(file.toNioPath());
+    });
+    if (project.getUserData(PROFILE) != null) {
+      item(menu, "Stop Showing Times from " + project.getUserData(PROFILE).name, () -> {
+        project.putUserData(PROFILE, null);
+        refresh();
+      });
+    }
     return menu;
+  }
+
+  /** Shows the times of a profile in this tab, and in the others once they are drawn again. */
+  private void readProfile(Path file) {
+    status.setText("Reading " + file.getFileName() + "…");
+    AppExecutorUtil.getAppExecutorService().execute(() -> {
+      try {
+        project.putUserData(PROFILE, Profile.read(file));
+      } catch (IOException | RuntimeException e) {
+        SwingUtilities.invokeLater(() -> status.setText("Could not read the profile: " + e.getMessage()));
+        return;
+      }
+      SwingUtilities.invokeLater(() -> {
+        if (!disposed) refresh();
+      });
+    });
   }
 
   private void set(Option option, boolean on) {
@@ -344,7 +387,7 @@ final class DiagramPanel extends JPanel implements Disposable {
         .setValue("callseq.option." + option.name(), on, option.initially);
     switch (option) {
       case ARGUMENTS -> arrange(() -> {});
-      case FIELDS, LIBRARIES, JDK -> refresh();
+      case FIELDS, LIBRARIES, JDK, COVERAGE -> refresh();
       case PREVIEW -> {
         split.setSecondComponent(on ? preview : null);
         if (view != null) showPreview();
@@ -541,6 +584,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     var filter = excluded;
     var drawn = page;
     int request = ++requests;
+    suites = activeSuites();
     status.setText("Reading the code…");
     if (page.compared == null || page.callers) {
       read(filter, null);
@@ -571,6 +615,20 @@ final class DiagramPanel extends JPanel implements Disposable {
     });
   }
 
+  /** The coverage that was active when this was last drawn. */
+  private Collection<CoverageSuitesBundle> suites = Set.of();
+
+  private Collection<CoverageSuitesBundle> activeSuites() {
+    return Set.copyOf(CoverageDataManager.getInstance(project).activeSuites());
+  }
+
+  private void coverageChanged() {
+    if (!isOn(Option.COVERAGE)) return;
+    SwingUtilities.invokeLater(() -> {
+      if (!disposed) refresh();
+    });
+  }
+
   /** The directory of the code that a page starts from. */
   private Path directory(Page drawn) throws IOException {
     var directory = ReadAction.computeBlocking(() -> {
@@ -583,41 +641,31 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   /** What there is to draw, and in words how it compares to the revision, if with one. */
-  private record Drawn(Diagram diagram, String comparison) {}
+  private record Drawn(Diagram diagram, String comparison, String ran) {}
 
   private void read(Predicate<String> filter, Revision revision) {
     comparison = "";
     compared = revision;
     int levels = page.depth;
     var drawn = page;
-    boolean callers = page.callers;
     boolean fields = isOn(Option.FIELDS);
     var follow = new Analyzer.Follow(isOn(Option.LIBRARIES), isOn(Option.JDK));
     var classes = java.util.List.copyOf(page.chosen);
     var toggled = Map.copyOf(page.folds);
-    ReadAction.nonBlocking(() -> {
-          var method = drawn.start();
-          if (method == null) return Optional.<Drawn>empty();
-          var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow, null);
-          var now = callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method);
-          if (revision == null) return Optional.of(new Drawn(now, ""));
-          var before = revision.of(method);
-          if (before == null) return Optional.of(new Drawn(now, "not there in " + revision.name));
-          var folds = new HashMap<>(toggled);
-          toggled.forEach((path, open) -> {
-            if (path.startsWith(Comparison.GONE)) folds.put(path.substring(Comparison.GONE.length()), open);
-          });
-          var result = Comparison.of(new Analyzer(project, levels, filter, classes, folds, fields, follow,
-              revision).analyze(before), now, revision.name);
-          return Optional.of(new Drawn(result.diagram(), result.summary()
-              + (revision.hasKotlinChanges() ? " (except in Kotlin)" : "")));
-        })
+    boolean covered = isOn(Option.COVERAGE);
+    var profile = project.getUserData(PROFILE);
+    ReadAction.nonBlocking(() -> read(drawn, levels, filter, classes, toggled, fields, follow, revision)
+            .map(found -> {
+              var runs = Runs.mark(project, found.diagram(), covered, profile);
+              return new Drawn(runs.diagram(), found.comparison(), runs.summary());
+            }))
         .inSmartMode(project)
         .expireWith(this)
         .coalesceBy(this)
         .finishOnUiThread(ModalityState.any(), found -> found.ifPresentOrElse(
             result -> {
               if (!result.comparison().isEmpty()) comparison = result.comparison();
+              ran = result.ran();
               show(result.diagram());
             }, () -> status.setText("The method no longer exists.")))
         .submit(AppExecutorUtil.getAppExecutorService())
@@ -625,6 +673,28 @@ final class DiagramPanel extends JPanel implements Disposable {
           if (error instanceof CancellationException) return; // replaced by a newer request
           SwingUtilities.invokeLater(() -> status.setText("Could not draw this: " + error));
         });
+  }
+
+  /** Reads the code, which needs its lock, and is empty if the method is gone. */
+  private Optional<Drawn> read(Page drawn, int levels, Predicate<String> filter,
+      java.util.List<String> classes, Map<String, Boolean> toggled, boolean fields,
+      Analyzer.Follow follow, Revision revision) {
+    boolean callers = drawn.callers;
+    var method = drawn.start();
+    if (method == null) return Optional.empty();
+    var analyzer = new Analyzer(project, levels, filter, classes, toggled, fields, follow, null);
+    var now = callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method);
+    if (revision == null) return Optional.of(new Drawn(now, "", ""));
+    var before = revision.of(method);
+    if (before == null) return Optional.of(new Drawn(now, "not there in " + revision.name, ""));
+    var folds = new HashMap<>(toggled);
+    toggled.forEach((path, open) -> {
+      if (path.startsWith(Comparison.GONE)) folds.put(path.substring(Comparison.GONE.length()), open);
+    });
+    var result = Comparison.of(new Analyzer(project, levels, filter, classes, folds, fields, follow,
+        revision).analyze(before), now, revision.name);
+    return Optional.of(new Drawn(result.diagram(), result.summary()
+        + (revision.hasKotlinChanges() ? " (except in Kotlin)" : ""), ""));
   }
 
   /** Changes the lanes, for which the code need not be read again. */
@@ -652,6 +722,10 @@ final class DiagramPanel extends JPanel implements Disposable {
     var mouse = new MouseAdapter() {
       @Override public void mouseMoved(MouseEvent e) {
         view.hover(e.getPoint());
+      }
+      @Override public void mouseEntered(MouseEvent e) {
+        // Nothing tells when coverage is closed
+        if (suites.size() > activeSuites().size()) coverageChanged();
       }
       @Override public void mouseExited(MouseEvent e) {
         view.hover(null);
@@ -712,6 +786,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     }
     if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
     if (!comparison.isEmpty()) text += ", " + comparison;
+    if (!ran.isEmpty()) text += ", " + ran;
     if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (page.callers ? "levels" : "depth") + ")";
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null

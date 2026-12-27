@@ -71,6 +71,7 @@ public final class TestStarter implements ApplicationStarter {
       testKotlin();
       testSaved();
       testCompare();
+      testRuns();
       return;
     }
     testSample();
@@ -523,6 +524,50 @@ public final class TestStarter implements ApplicationStarter {
     has(panel, "Shelf.put()");
     has(panel, "Box.open()");
     has(panel, "Shelf.step() [target]");
+  }
+
+  private void testRuns() throws Exception {
+    var panel = show("runs.Mill", "grind");
+    hasNot(panel, "not run");
+    var coverage = com.intellij.coverage.CoverageDataManager.getInstance(project);
+    var runner = com.intellij.coverage.CoverageRunner.EP_NAME.getExtensionList().stream()
+        .filter(r -> r.getId().equals("idea")).findFirst().orElseThrow();
+    edt(() -> {
+      var suite = coverage.addExternalCoverageSuite(output.resolve("mill.ic"), runner);
+      coverage.chooseSuitesBundle(new com.intellij.coverage.CoverageSuitesBundle(suite));
+      return null;
+    });
+    await(panel, "11 ran and 3 did not");
+    has(panel, "Mill.explode() - [not run]\nMill.work() [not run]\nMill.work() [not run]\n");
+    has(panel, "Mill.slow() -\n");
+    picture(panel, "coverage.png");
+    menuItem(panel, "optionsMenu", "Gray Out What Did Not Run, after Run with Coverage");
+    awaitGone(panel, "not run");
+    edt(() -> {
+      var read = panel.getClass().getDeclaredMethod("readProfile", Path.class);
+      read.setAccessible(true);
+      return read.invoke(panel, output.resolve("mill.jfr"));
+    });
+    await(panel, "samples in mill.jfr");
+    java.nio.file.Files.writeString(output.resolve("runs.txt"), text(panel));
+    picture(panel, "profile.png");
+    var share = java.util.regex.Pattern.compile("Mill\\.(slow|fast)\\(\\) - \\[(\\d+)%]").matcher(text(panel));
+    var shares = new TreeMap<String, Integer>();
+    while (share.find()) shares.put(share.group(1), Integer.valueOf(share.group(2)));
+    // Three quarters of the work, give or take what sampling misses
+    check("a profile's shares " + shares, true, shares.size() == 2 && shares.get("slow") > 60
+        && shares.get("slow") < 90 && shares.get("slow") + shares.get("fast") > 90);
+    menuItem(panel, "optionsMenu", "Stop Showing Times from mill.jfr");
+    awaitGone(panel, "samples in");
+    menuItem(panel, "optionsMenu", "Gray Out What Did Not Run, after Run with Coverage");
+    await(panel, "not run");
+    edt(() -> {
+      for (var bundle : List.copyOf(coverage.activeSuites())) coverage.closeSuitesBundle(bundle);
+      var view = view(panel);
+      view.dispatchEvent(new MouseEvent(view, MouseEvent.MOUSE_ENTERED, 0, 0, 5, 5, 0, false));
+      return null;
+    });
+    awaitGone(panel, "not run");
   }
 
   private void testCompare() throws Exception {
