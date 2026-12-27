@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Set;
 
 /** A sequence diagram: the classes across the top, and the calls between them in order. */
-record Diagram(String title, List<String> lifelines, List<Item> items, int calls,
+record Diagram(List<String> lifelines, List<Item> items, int calls,
     Set<String> unresolved, boolean truncated) {
 
   sealed interface Item {}
@@ -26,6 +26,11 @@ record Diagram(String title, List<String> lifelines, List<Item> items, int calls
       List<Implementation> implementations, String path, Fold fold,
       Context context, List<Item> body)
       implements Item {
+    Call withNote(String other) {
+      return new Call(from, to, className, methodName, other, async, target, site,
+          implementations, path, fold, context, body);
+    }
+
     String label() {
       return methodName + (methodName.startsWith("lambda") ? "" : "()")
           + (note.isEmpty() ? "" : " [" + note + "]");

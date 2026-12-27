@@ -5,7 +5,7 @@ import com.intellij.psi.PsiMethod;
 import com.intellij.psi.util.PsiTreeUtil;
 
 /** Opens the diagram of the method under the caret, or else of the one around it. */
-public final class ShowSequenceAction extends AnAction {
+public class ShowSequenceAction extends AnAction {
   @Override public ActionUpdateThread getActionUpdateThread() {
     return ActionUpdateThread.BGT;
   }
@@ -18,8 +18,12 @@ public final class ShowSequenceAction extends AnAction {
   @Override public void actionPerformed(AnActionEvent event) {
     var method = findMethod(event);
     if (event.getProject() != null && method != null) {
-      SequenceToolWindow.open(event.getProject(), method);
+      SequenceToolWindow.open(event.getProject(), method, callers());
     }
+  }
+
+  boolean callers() {
+    return false;
   }
 
   private static PsiMethod findMethod(AnActionEvent event) {

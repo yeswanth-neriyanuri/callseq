@@ -41,6 +41,9 @@ final class Analyzer {
   private final Set<String> unresolved = new TreeSet<>();
   /** The bodies drawn since the enclosing call began, to not draw a passed function twice. */
   private Set<PsiElement> ran = new HashSet<>();
+  /** When looking for the paths to a method, that method and those that lead to it. */
+  private PsiMethod goal;
+  private Set<PsiMethod> leading;
   private boolean includeTests;
   private boolean truncated;
   private int calls;
@@ -63,10 +66,33 @@ final class Analyzer {
     includeTests = isTest(start);
     var root = call(0, new Code(start, Map.of()), start, start, 0, false, "",
         new Context(List.of(), null));
+    return diagram(List.of(root));
+  }
+
+  /** Draws every path to a method from up to the maximum depth of calls away. */
+  Diagram analyzeCallers(PsiMethod target) {
+    includeTests = isTest(target);
+    var finder = new CallerFinder(target, maxDepth, GlobalSearchScope.projectScope(project),
+        m -> isSource(m) && (includeTests || !isTest(m)));
+    goal = target;
+    leading = finder.methods();
+    truncated = finder.truncated();
+    var paths = new ArrayList<Item>();
+    for (var start : finder.starts()) {
+      if (excluded.test(ownerAndName(start))) continue;
+      var call = call(0, new Code(start, Map.of()), start, start, 0, false,
+          ownerAndName(start) + start.getTextOffset(), new Context(List.of(), null));
+      if (call.body().isEmpty() && !start.equals(target)) continue;
+      paths.add(finder.hasMoreCallers(start) ? call.withNote("has callers, raise levels") : call);
+    }
+    unresolved.clear(); // calls beside the paths, which are not drawn
+    return diagram(paths);
+  }
+
+  private Diagram diagram(List<Item> items) {
     var names = Stream.concat(Stream.of("Caller"),
         lifelines.keySet().stream().map(Analyzer::nameOf)).toList();
-    return new Diagram(nameOf(start.getContainingClass()) + "." + start.getName(),
-        names, List.of(root), calls, unresolved, truncated);
+    return new Diagram(names, items, calls, unresolved, truncated);
   }
 
   /** The declared method is the one named at the call, or null for a lambda. */
@@ -76,7 +102,8 @@ final class Analyzer {
     var element = code.element();
     var owner = ownerOf(element);
     int to = lifelines.computeIfAbsent(owner, c -> lifelines.size() + 1);
-    int remaining = Math.max(0, maxDepth - depth - 1);
+    // A path is drawn in full, once
+    int remaining = (leading != null) ? 1 : Math.max(0, maxDepth - depth - 1);
     var others = (declared == null) ? List.<PsiMethod>of() : implementations(declared);
     calls++;
     ran.add(element);
@@ -84,7 +111,9 @@ final class Analyzer {
     var note = "";
     var fold = Fold.NONE;
     List<Item> body = List.of();
-    if (element instanceof PsiMethod method && isAbstract(method)) {
+    if (element.equals(goal)) {
+      note = "target";
+    } else if (element instanceof PsiMethod method && isAbstract(method)) {
       note = others.size() + (others.size() == 1 ? " implementation" : " implementations");
     } else if (stack.contains(element)) {
       note = "recursive";
@@ -102,7 +131,7 @@ final class Analyzer {
         if (repeated && !folds.containsKey(path)) note = "shown above";
       }
     }
-    if (note.isEmpty() && element.equals(declared) && !others.isEmpty()) {
+    if (note.isEmpty() && leading == null && element.equals(declared) && !others.isEmpty()) {
       note = "+" + others.size() + (others.size() == 1 ? " override" : " overrides");
     }
 
@@ -178,8 +207,11 @@ final class Analyzer {
               .map(s -> new Section(s.label(), prune(s.items(), after, afterInLoop, locks))).toList();
           var kept = simplify(fragment.kind(), sections);
           if (kept != null) result.addFirst(kept);
-          follows |= hasCall;
-          loops |= hasCall;
+          // Leaving a try block is not what skips its catch section
+          if (!fragment.sections().get(0).label().startsWith("catch ")) {
+            follows |= hasCall;
+            loops |= hasCall;
+          }
         }
       }
     }
@@ -223,7 +255,7 @@ final class Analyzer {
     final boolean probe;
     final String path;
     /** Lambdas put in a variable, drawn where they are written only if nothing here runs them. */
-    final Map<PsiLambdaExpression, List<Item>> stored = new LinkedHashMap<>();
+    Map<PsiLambdaExpression, List<Item>> stored = new LinkedHashMap<>();
     List<Item> out = new ArrayList<>();
     /** What a return statement leaves. */
     String exiting;
@@ -243,7 +275,43 @@ final class Analyzer {
 
     /** Draws a call to a body, and returns it unless hidden; a probe only leaves a mark. */
     Call emit(Code target, PsiMethod declared, PsiElement site, boolean async) {
-      if (isHidden(target.element())) return null;
+      if (leading != null) {
+        var candidates = leadingTargets(target, declared);
+        if (candidates.size() > 1) {
+          for (var candidate : candidates) {
+            fragment("opt", "if it is " + nameOf(ownerOf(candidate.element())),
+                () -> draw(candidate, declared, site, async));
+          }
+          return null;
+        }
+        return candidates.isEmpty() ? null : draw(candidates.get(0), declared, site, async);
+      }
+      return isHidden(target.element()) ? null : draw(target, declared, site, async);
+    }
+
+    boolean leads(Code function) {
+      if (function.element() instanceof PsiMethod method) return leading.contains(method);
+      return !stack.contains(function.element())
+          && !scan(function, self, depth + 1, true, path, context).isEmpty();
+    }
+
+    /** The bodies that a call can reach which lead to the goal. */
+    List<Code> leadingTargets(Code target, PsiMethod declared) {
+      if (stack.contains(target.element()) || excluded.test(ownerAndName(target.element()))) {
+        return List.of();
+      }
+      if (!(target.element() instanceof PsiMethod method)) {
+        return leads(target) ? List.of(target) : List.of();
+      }
+      if (leading.contains(method)) return List.of(target);
+      return implementations(declared == null ? method : declared).stream()
+          .filter(m -> leading.contains(m) && !stack.contains(m))
+          .filter(m -> !excluded.test(ownerAndName(m)))
+          .map(m -> resolveTo(m, Arrays.stream(method.getParameterList().getParameters())
+              .map(target.functions()::get).toList())).toList();
+    }
+
+    Call draw(Code target, PsiMethod declared, PsiElement site, boolean async) {
       if (probe) {
         out.add(new Fragment("", List.of()));
         return null;
@@ -253,6 +321,11 @@ final class Analyzer {
           - code.element().getTextRange().getStartOffset();
       var call = call(self, target, declared, site, depth + 1, async,
           path + "/" + offset + ":" + nameOf(target.element()), callContext);
+      if (leading != null && call.body().isEmpty() && call.fold() == Fold.NONE
+          && !target.element().equals(goal)) {
+        expanded.remove(target); // it was not drawn, so must not be called shown above
+        return null;
+      }
       out.add(call);
       return call;
     }
@@ -364,7 +437,11 @@ final class Analyzer {
       var outer = exiting;
       exiting = "lambda";
       var before = context;
+      var outerStored = stored;
+      stored = new LinkedHashMap<>();
       var items = capture(() -> visit(lambda.getBody()));
+      finishStored();
+      stored = outerStored;
       context = before;
       exiting = outer;
       return probe ? items : prune(items);
@@ -463,8 +540,11 @@ final class Analyzer {
       var functions = new ArrayList<List<Code>>();
       for (int i = 0; i < arguments.length; i++) {
         var sam = functionType(method, i);
-        functions.add((sam == null) ? null
-            : functions(arguments[i], sam, code.functions(), new HashSet<>()));
+        var found = (sam == null) ? null
+            : functions(arguments[i], sam, code.functions(), new HashSet<>());
+        // Paths that differ only in a function beside the point are the same path
+        functions.add((found == null || leading == null) ? found
+            : found.stream().filter(this::leads).toList());
       }
       boolean source = isSource(method);
       var before = ran;
@@ -488,7 +568,7 @@ final class Analyzer {
           within(runBy(method, site), () -> visit(argument));
         } else if (task) {
           for (var function : passed) emit(function, null, argument, true);
-        } else if (!source || call != null) {
+        } else if (!source || call != null || leading != null) {
           for (var function : passed) {
             within(runBy(method, site), () -> fragment("opt",
                 "when " + method.getName() + "() runs it",
@@ -712,7 +792,10 @@ final class Analyzer {
 
   /** Picks the body that a call reaches: a chosen class's, or an only implementation. */
   private Code resolve(PsiMethod method, List<List<Code>> arguments) {
-    var target = resolve(method);
+    return resolveTo(resolve(method), arguments);
+  }
+
+  private static Code resolveTo(PsiMethod target, List<List<Code>> arguments) {
     var functions = new HashMap<PsiParameter, List<Code>>();
     var parameters = target.getParameterList().getParameters();
     for (int i = 0; arguments != null && i < Math.min(parameters.length, arguments.size()); i++) {
@@ -910,7 +993,7 @@ final class Analyzer {
         && call.getMethodExpression().textMatches("super");
   }
 
-  private static String ownerAndName(PsiParameterListOwner element) {
+  static String ownerAndName(PsiParameterListOwner element) {
     return nameOf(ownerOf(element)) + "." + nameOf(element);
   }
 

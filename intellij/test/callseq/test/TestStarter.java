@@ -63,7 +63,9 @@ public final class TestStarter implements ApplicationStarter {
     testStored();
     testFolding();
     testLocks();
+    testPaths();
     testCaffeine();
+    testCaffeinePaths();
     testSpring();
   }
 
@@ -152,6 +154,9 @@ public final class TestStarter implements ApplicationStarter {
         Stored.work() + [shown above]
         opt when the lambda is run
         Stored.work() + [shown above]
+        opt when the lambda is run
+        opt when the lambda is run
+        Stored.onEvent() + [shown above]
         Shelf.keep()
         opt when keep() runs it
         Stored.onEvent() + [shown above]
@@ -224,6 +229,22 @@ public final class TestStarter implements ApplicationStarter {
         """;
     check("locks and tasks", expected, text(panel).split("\n", 2)[1]);
     picture(panel, "locks.png");
+    edt(() -> {
+      com.intellij.ui.JBColor.setDark(true);
+      UIManager.put("Panel.background", new Color(0x1E1F22));
+      UIManager.put("Label.foreground", new Color(0xDFE1E5));
+      return null;
+    });
+    edt(() -> { field(panel, JSpinner.class).setValue(5); return null; });
+    await(panel, "Locks.entry()");
+    Thread.sleep(500);
+    picture(panel, "dark.png");
+    edt(() -> {
+      com.intellij.ui.JBColor.setDark(false);
+      UIManager.put("Panel.background", null);
+      UIManager.put("Label.foreground", null);
+      return null;
+    });
     int height = view(panel).getPreferredSize().height;
     edt(() -> {
       field(panel, JCheckBox.class).doClick(0);
@@ -236,11 +257,76 @@ public final class TestStarter implements ApplicationStarter {
     edt(() -> { field(panel, JCheckBox.class).doClick(0); return null; });
   }
 
+  private void testPaths() throws Exception {
+    var panel = show("Paths", "goal", "callseq.ShowCallers");
+    var expected = """
+        Paths.direct()
+        opt ready
+        Paths.middle() -
+        Paths.goal() [target]
+        Paths.locked()
+        locks lock
+        Paths.middle() + [shown above] {lock}
+        unlocks lock
+        Paths.inTask()
+        Cleaner.run() - async task 1
+        Paths.goal() [target] task 1
+        Paths.inLambda()
+        opt when the task is run
+        Paths.goal() [target] task 2
+        Paths.throughField()
+        Paths.lambda in stored() -
+        Paths.viaField() -
+        Paths.goal() [target]
+        Paths.throughInterface()
+        BigStore.save() -
+        Paths.goal() [target]
+        """;
+    check("paths to a method", expected, text(panel).split("\n", 2)[1]);
+    picture(panel, "paths.png");
+    edt(() -> { field(panel, JSpinner.class).setValue(1); return null; });
+    await(panel, "Paths.middle() [has callers, raise levels]");
+    hasNot(panel, "Paths.direct()");
+    has(show("Paths", "unrelatedToo", "callseq.ShowCallers"), "Nothing in the project");
+  }
+
+  private void testCaffeinePaths() throws Exception {
+    long begin = System.nanoTime();
+    var panel = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "evictEntries",
+        "callseq.ShowCallers");
+    System.out.printf("Caffeine paths, 3 up: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(panel));
+    has(panel, "BoundedLocalCache.performCleanUp() -\nlocks evictionLock\n"
+        + "BoundedLocalCache.maintenance() - {evictionLock}\n"
+        + "BoundedLocalCache.evictEntries() [target] {evictionLock}\n");
+    hasNot(panel, "\nBoundedLocalCache.expireEntries() [has callers");
+    java.nio.file.Files.writeString(output.resolve("caffeine-paths.txt"), text(panel));
+    picture(panel, "caffeine-paths.png");
+    var access = show("com.github.benmanes.caffeine.cache.BoundedLocalCache", "onAccess",
+        "callseq.ShowCallers");
+    has(access, "BoundedLocalCache.drainReadBuffer()");
+  }
+
   private void testSpring() throws Exception {
     long begin = System.nanoTime();
     var panel = show("org.springframework.context.support.AbstractApplicationContext", "refresh");
     System.out.printf("Spring depth 4: %d ms, %s%n",
         (System.nanoTime() - begin) / 1_000_000, status(panel));
+    has(show("org.springframework.context.support.AbstractApplicationContext",
+        "finishBeanFactoryInitialization", "callseq.ShowCallers"), "left out by Hide");
+    edt(() -> {
+      var hide = field(panel, JTextField.class);
+      hide.setText("");
+      hide.postActionEvent();
+      return null;
+    });
+    begin = System.nanoTime();
+    var paths = show("org.springframework.beans.factory.support.DefaultListableBeanFactory",
+        "preInstantiateSingletons", "callseq.ShowCallers");
+    System.out.printf("Spring paths, 3 up: %d ms, %s%n",
+        (System.nanoTime() - begin) / 1_000_000, status(paths));
+    picture(paths, "spring-paths.png");
+    has(paths, "AbstractApplicationContext.finishBeanFactoryInitialization() -");
     has(panel, "AbstractApplicationContext.invokeBeanFactoryPostProcessors()");
     has(panel, "AbstractApplicationContext.finishBeanFactoryInitialization()");
     picture(panel, "spring.png");
@@ -285,6 +371,10 @@ public final class TestStarter implements ApplicationStarter {
 
   /** Invokes the registered action with the caret on the method, and returns the new tab. */
   private JComponent show(String type, String name) throws Exception {
+    return show(type, name, "callseq.Show");
+  }
+
+  private JComponent show(String type, String name, String actionId) throws Exception {
     var method = ReadAction.computeBlocking(() -> Arrays.stream(JavaPsiFacade.getInstance(project)
         .findClass(type, GlobalSearchScope.projectScope(project)).findMethodsByName(name, false))
         .filter(m -> m.getBody() != null).findFirst().orElseThrow());
@@ -295,7 +385,7 @@ public final class TestStarter implements ApplicationStarter {
       var context = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
           .add(CommonDataKeys.EDITOR, editor)
           .add(CommonDataKeys.PSI_FILE, method.getContainingFile()).build();
-      var action = ActionManager.getInstance().getAction("callseq.Show");
+      var action = ActionManager.getInstance().getAction(actionId);
       var event = AnActionEvent.createEvent(action, context, null, "test", ActionUiKind.NONE, null);
       ReadAction.runBlocking(() -> action.update(event));
       check("action is offered on " + name, true, event.getPresentation().isEnabledAndVisible());
@@ -303,7 +393,8 @@ public final class TestStarter implements ApplicationStarter {
       return ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
           .getContentManager().getSelectedContent().getComponent();
     });
-    await(panel, " calls, ");
+    if (!poll(panel, "Reading", false) && !text(panel).contains("Nothing")
+        && !text(panel).contains("left out by Hide")) fail("no diagram of " + name);
     return panel;
   }
 
@@ -463,7 +554,7 @@ public final class TestStarter implements ApplicationStarter {
     for (var child : controls.getComponents()) {
       if (child instanceof JLabel label) labels.append(label.getText()).append(' ');
     }
-    return labels.toString().replace("Depth: Hide: ", "").strip();
+    return labels.toString().replaceAll("(Depth|Levels up): Hide: ", "").strip();
   }
 
   private void picture(JComponent panel, String name) throws Exception {

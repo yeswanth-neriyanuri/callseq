@@ -25,6 +25,9 @@ class Stored {
     Runnable local = () -> work();
     local.run();
     Runnable unused = () -> work();
+    Runnable nested = () -> {
+      Runnable inner = () -> onEvent(key);
+    };
     shelf.keep(callback);
     queue.poll().run();
     if (key.length() > 3) {

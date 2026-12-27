@@ -15,6 +15,7 @@ import com.intellij.util.ui.JBUI;
 import java.awt.*;
 import java.awt.event.*;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.function.Predicate;
 import java.util.regex.*;
 import javax.swing.*;
@@ -24,10 +25,12 @@ final class DiagramPanel extends JPanel implements Disposable {
   private static final String HIDE_KEY = "callseq.hide";
   private static final String CONTEXTS_KEY = "callseq.contexts";
   private static final int DEFAULT_DEPTH = 4;
+  private static final int DEFAULT_LEVELS = 3;
   private static final int MAX_LEGEND = 8;
 
   private final Project project;
   private final SmartPsiElementPointer<PsiMethod> start;
+  private final boolean callers;
   private final Set<String> chosen = new LinkedHashSet<>();
   private final Map<String, Boolean> folds = new HashMap<>();
   private final JSpinner depth = new JSpinner(new SpinnerNumberModel(DEFAULT_DEPTH, 1, 100, 1));
@@ -38,8 +41,11 @@ final class DiagramPanel extends JPanel implements Disposable {
   private final JBScrollPane scroll = new JBScrollPane();
   private DiagramView view;
 
-  DiagramPanel(Project project, PsiMethod method) {
+  /** Callers is whether to show the paths to the method, instead of the calls that it makes. */
+  DiagramPanel(Project project, PsiMethod method, boolean callers) {
     super(new BorderLayout());
+    this.callers = callers;
+    if (callers) depth.setValue(DEFAULT_LEVELS);
     this.project = project;
     this.start = SmartPointerManager.createPointer(method);
 
@@ -58,7 +64,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     refresh.addActionListener(e -> hideChanged());
 
     var controls = new JPanel(new FlowLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4)));
-    controls.add(new JBLabel("Depth:"));
+    controls.add(new JBLabel(callers ? "Levels up:" : "Depth:"));
     controls.add(depth);
     controls.add(new JBLabel("Hide:"));
     controls.add(hide);
@@ -96,15 +102,20 @@ final class DiagramPanel extends JPanel implements Disposable {
     status.setText("Reading the code…");
     ReadAction.nonBlocking(() -> {
           var method = start.getElement();
-          return (method == null) ? Optional.<Diagram>empty()
-              : Optional.of(new Analyzer(project, levels, filter, classes, toggled).analyze(method));
+          if (method == null) return Optional.<Diagram>empty();
+          var analyzer = new Analyzer(project, levels, filter, classes, toggled);
+          return Optional.of(callers ? analyzer.analyzeCallers(method) : analyzer.analyze(method));
         })
         .inSmartMode(project)
         .expireWith(this)
         .coalesceBy(this)
         .finishOnUiThread(ModalityState.any(), result -> result.ifPresentOrElse(
             this::show, () -> status.setText("The method no longer exists.")))
-        .submit(AppExecutorUtil.getAppExecutorService());
+        .submit(AppExecutorUtil.getAppExecutorService())
+        .onError(error -> {
+          if (error instanceof CancellationException) return; // replaced by a newer request
+          SwingUtilities.invokeLater(() -> status.setText("Could not draw this: " + error));
+        });
   }
 
   private void show(Diagram diagram) {
@@ -140,8 +151,13 @@ final class DiagramPanel extends JPanel implements Disposable {
     scroll.getViewport().setViewPosition(position);
 
     var text = diagram.calls() + " calls, " + (diagram.lifelines().size() - 1) + " classes";
+    if (callers) {
+      text = diagram.items().isEmpty() ? "Every path to this is left out by Hide"
+          : (diagram.calls() <= 1) ? "Nothing in the project was found to call this"
+          : diagram.items().size() + " starting points, " + text;
+    }
     if (!diagram.unresolved().isEmpty()) text += ", " + diagram.unresolved().size() + " unresolved";
-    if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the depth)";
+    if (diagram.truncated()) text += ", stopped at " + Analyzer.MAX_CALLS + " (lower the " + (callers ? "levels" : "depth") + ")";
     status.setText(text);
     status.setToolTipText(diagram.unresolved().isEmpty() ? null
         : "Unresolved: " + String.join(", ", diagram.unresolved()));
@@ -176,7 +192,8 @@ final class DiagramPanel extends JPanel implements Disposable {
     item(menu, "Go to Where It Is Called", () -> open(call.site()));
     if (ReadAction.computeBlocking(call.target()::getElement) instanceof PsiMethod method
         && ReadAction.computeBlocking(method::getBody) != null) {
-      item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method));
+      item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
+      item(menu, "Paths to Here", () -> SequenceToolWindow.open(project, method, true));
     }
     if (call.fold() != Fold.NONE) {
       item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));

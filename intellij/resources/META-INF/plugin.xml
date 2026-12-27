@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>callseq</id>
   <name>Call Sequence</name>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
   <vendor>Yeshwanth Neriyanuri</vendor>
   <description><![CDATA[
     Draws a sequence diagram of everything a Java method calls, to any depth.
@@ -20,6 +20,13 @@
     <action id="callseq.Show" class="callseq.ShowSequenceAction" text="Show Call Sequence"
         description="Draw a sequence diagram of everything this method calls"
         icon="AllIcons.Hierarchy.Subtypes">
+      <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+      <add-to-group group-id="StructureViewPopupMenu" anchor="last"/>
+    </action>
+    <action id="callseq.ShowCallers" class="callseq.ShowCallersAction" text="Show Paths to Here"
+        description="Draw every path of calls in the project that leads to this method"
+        icon="AllIcons.Hierarchy.Supertypes">
       <add-to-group group-id="EditorPopupMenu" anchor="last"/>
       <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
       <add-to-group group-id="StructureViewPopupMenu" anchor="last"/>

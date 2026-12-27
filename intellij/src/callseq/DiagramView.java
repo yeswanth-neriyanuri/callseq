@@ -348,7 +348,8 @@ final class DiagramView extends JComponent {
       if (!bar.bounds().intersects(clip)) continue;
       g.setColor(bar.color() == ARROW ? BAR : ColorUtil.mix(getBackground(), bar.color(), 0.3));
       g.fill(bar.bounds());
-      g.setColor(LINE);
+      // Nested bars overlap, so their edges have to stand out in a dark theme too
+      g.setColor(ColorUtil.mix(getBackground(), bar.color(), 0.7));
       g.draw(bar.bounds());
     }
     for (var box : boxes) {
