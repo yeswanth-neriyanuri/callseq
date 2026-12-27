@@ -1,6 +1,7 @@
 package callseq;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.WriteIntentReadAction;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.EditorFactory;
 import com.intellij.openapi.editor.EditorKind;
@@ -24,6 +25,11 @@ final class Preview extends JPanel implements Disposable {
 
   /** Shows a file from the line of an offset, which it also marks. */
   void show(VirtualFile file, int offset) {
+    // A click on the diagram does not come with the lock that an editor needs
+    WriteIntentReadAction.run(() -> open(file, offset));
+  }
+
+  private void open(VirtualFile file, int offset) {
     var document = FileDocumentManager.getInstance().getDocument(file);
     if (document == null) return;
     if (editor == null || editor.getDocument() != document) {
@@ -41,11 +47,11 @@ final class Preview extends JPanel implements Disposable {
     var shown = editor;
     shown.getCaretModel().moveToOffset(Math.min(offset, document.getTextLength()));
     // A new editor has no size to scroll within until it is laid out
-    SwingUtilities.invokeLater(() -> {
+    SwingUtilities.invokeLater(() -> WriteIntentReadAction.run(() -> {
       if (shown.isDisposed()) return;
       var at = shown.visualPositionToXY(shown.getCaretModel().getVisualPosition());
       shown.getScrollingModel().scrollVertically(Math.max(0, at.y - 2 * shown.getLineHeight()));
-    });
+    }));
   }
 
   @Override public void dispose() {

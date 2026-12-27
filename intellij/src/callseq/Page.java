@@ -1,5 +1,6 @@
 package callseq;
 
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiMethod;
 import com.intellij.psi.SmartPointerManager;
@@ -34,11 +35,14 @@ final class Page {
   Point position;
 
   Page(PsiMethod method, boolean callers) {
-    this.start = SmartPointerManager.createPointer(Kotlin.declaration(method));
+    // The user's clicks do not come with the lock that this needs
+    this.start = ReadAction.computeBlocking(
+        () -> SmartPointerManager.createPointer(Kotlin.declaration(method)));
     this.callers = callers;
     this.depth = callers ? DEFAULT_LEVELS : DEFAULT_DEPTH;
     this.title = (callers ? "Paths to " : "")
-        + (method.isConstructor() ? "new " + method.getName() : Analyzer.ownerAndName(method));
+        + ReadAction.computeBlocking(
+            () -> method.isConstructor() ? "new " + method.getName() : Analyzer.ownerAndName(method));
   }
 
   /** The method that it starts from, or that its paths lead to; null if that no longer exists. */

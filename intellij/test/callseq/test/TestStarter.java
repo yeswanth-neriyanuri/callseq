@@ -4,6 +4,7 @@ import com.intellij.ide.impl.ProjectUtil;
 import com.intellij.openapi.actionSystem.*;
 import com.intellij.openapi.actionSystem.ex.ActionUtil;
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext;
+import com.intellij.openapi.application.WriteIntentReadAction;
 import com.intellij.openapi.application.*;
 import com.intellij.openapi.fileEditor.*;
 import com.intellij.openapi.project.*;
@@ -666,7 +667,7 @@ public final class TestStarter implements ApplicationStarter {
     await(opened, "note Own transaction.");
     check("a saved diagram looks the same", expected, text(opened).split("\n", 2)[1]);
     check("also its columns", lanes, lifelines(opened));
-    annotate(opened, "Till.open()", "");
+    edt(() -> { menu(opened, "Till.open()", "Remove Note"); return null; });
     hasNot(opened, "A leaf.");
     var other = show("shop.Till", "open");
     menuItem(other, "savedMenu", "Open Placing an order");
@@ -1032,12 +1033,12 @@ public final class TestStarter implements ApplicationStarter {
 
   private void testCaret() throws Exception {
     var panel = show("shop.OrderController", "place");
-    menuItem(panel, "optionsMenu", "Select the Call at the Editor's Caret");
+    menuItem(panel, "optionsMenu", "Follow the Editor: Select the Call at Its Caret");
     caret("audit.outside()");
     awaitSelected(panel, "outside");
     caret("class Till { void open() { System");
     awaitSelected(panel, "open");
-    menuItem(panel, "optionsMenu", "Select the Call at the Editor's Caret");
+    menuItem(panel, "optionsMenu", "Follow the Editor: Select the Call at Its Caret");
     caret("audit.outside()");
     Thread.sleep(400);
     check("turned off", "open", selected(panel));
@@ -1258,14 +1259,24 @@ public final class TestStarter implements ApplicationStarter {
     edt(() -> {
       var build = panel.getClass().getDeclaredMethod(menu);
       build.setAccessible(true);
-      for (var child : ((Container) build.invoke(panel)).getComponents()) {
-        if (child instanceof JMenuItem found && found.getText().equals(item)) {
-          found.doClick(0);
-          return null;
-        }
-      }
-      throw new AssertionError("No menu item " + item);
+      choose(build.invoke(panel), item);
+      return null;
     });
+  }
+
+  /** Runs what is under these names in a menu, one in the other. */
+  private static void choose(Object menu, String... path) throws Exception {
+    var found = (com.intellij.openapi.actionSystem.AnAction) menu;
+    for (var name : path) {
+      found = Arrays.stream(((com.intellij.openapi.actionSystem.DefaultActionGroup) found)
+              .getChildActionsOrStubs())
+          .filter(a -> name.equals(a.getTemplatePresentation().getText())).findFirst()
+          .orElseThrow(() -> new AssertionError("No menu item " + name));
+    }
+    found.actionPerformed(com.intellij.openapi.actionSystem.AnActionEvent.createEvent(
+        com.intellij.openapi.actionSystem.DataContext.EMPTY_CONTEXT,
+        found.getTemplatePresentation().clone(), "test",
+        com.intellij.openapi.actionSystem.ActionUiKind.NONE, null));
   }
 
   /** Shading must not stop between two rows that are under the same lock. */
@@ -1336,10 +1347,7 @@ public final class TestStarter implements ApplicationStarter {
     edt(() -> {
       var build = panel.getClass().getDeclaredMethod("laneMenu", String.class);
       build.setAccessible(true);
-      Arrays.stream(((Container) build.invoke(panel, lane)).getComponents())
-          .filter(JMenuItem.class::isInstance).map(JMenuItem.class::cast)
-          .filter(i -> i.getText().equals(item)).findFirst()
-          .orElseThrow(() -> new AssertionError("No menu item " + item)).doClick(0);
+      choose(build.invoke(panel, lane), item);
       return null;
     });
   }
@@ -1489,7 +1497,7 @@ public final class TestStarter implements ApplicationStarter {
     var place = ReadAction.computeBlocking(() -> method.getBody() != null ? method.getBody().getTextOffset()
         : method.getNavigationElement().getTextRange().getEndOffset() - 1);
     var file = ReadAction.computeBlocking(() -> method.getNavigationElement().getContainingFile());
-    var panel = edt(() -> {
+    var panel = edt(() -> WriteIntentReadAction.computeThrowable(() -> { // as IntelliJ runs actions
       var editor = FileEditorManager.getInstance(project).openTextEditor(new OpenFileDescriptor(
           project, file.getVirtualFile(), place),
           true);
@@ -1503,7 +1511,7 @@ public final class TestStarter implements ApplicationStarter {
       action.actionPerformed(event);
       return ToolWindowManager.getInstance(project).getToolWindow("Call Sequence")
           .getContentManager().getSelectedContent().getComponent();
-    });
+    }));
     if (!poll(panel, "Reading", false) && !text(panel).contains("Nothing")
         && !text(panel).contains("left out by Hide")) fail("no diagram of " + name);
     return panel;
@@ -1599,15 +1607,7 @@ public final class TestStarter implements ApplicationStarter {
     var target = callAt.invoke(view, find(view, call));
     var build = panel.getClass().getDeclaredMethod("menu", target.getClass());
     build.setAccessible(true);
-    Container items = (Container) build.invoke(panel, target);
-    JMenuItem found = null;
-    for (var name : path) {
-      found = Arrays.stream(items.getComponents()).filter(JMenuItem.class::isInstance)
-          .map(JMenuItem.class::cast).filter(i -> name.equals(i.getText())).findFirst()
-          .orElseThrow(() -> new AssertionError("No menu item " + name));
-      if (found instanceof JMenu submenu) items = submenu.getPopupMenu();
-    }
-    found.doClick(0);
+    choose(build.invoke(panel, target), path);
   }
 
   /** The status line, then every call and fragment of the diagram. */
@@ -1721,14 +1721,7 @@ public final class TestStarter implements ApplicationStarter {
 
   private void testExport() throws Exception {
     var panel = show("Locks", "entry");
-    edt(() -> {
-      var build = panel.getClass().getDeclaredMethod("exportMenu");
-      build.setAccessible(true);
-      for (var item : ((JPopupMenu) build.invoke(panel)).getComponents()) {
-        if (item instanceof JMenuItem copy && copy.getText().equals("Copy as Markdown")) copy.doClick(0);
-      }
-      return null;
-    });
+    menuItem(panel, "exportMenu", "Copy as Markdown");
     String copied = com.intellij.openapi.ide.CopyPasteManager.getInstance()
         .getContents(java.awt.datatransfer.DataFlavor.stringFlavor);
     var expected = """
@@ -1807,13 +1800,14 @@ public final class TestStarter implements ApplicationStarter {
 
   private static <T> T edt(Callable<T> action) throws Exception {
     var result = new Object[2];
-    ApplicationManager.getApplication().invokeAndWait(() -> {
+    // Without IntelliJ's locks, as a user's clicks on the diagram come
+    SwingUtilities.invokeAndWait(() -> {
       try {
         result[0] = action.call();
       } catch (Throwable t) {
         result[1] = t;
       }
-    }, ModalityState.any());
+    });
     if (result[1] instanceof Throwable t) throw new Exception(t);
     @SuppressWarnings("unchecked") var value = (T) result[0];
     return value;

@@ -18,6 +18,7 @@ import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.actionSystem.KeyboardShortcut;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.application.WriteIntentReadAction;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.EditorFactory;
 import com.intellij.openapi.editor.EditorKind;
@@ -29,7 +30,6 @@ import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.JBPopupMenu;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.SystemInfo;
@@ -169,24 +169,24 @@ final class DiagramPanel extends JPanel implements Disposable {
     controls.add(hide);
     controls.add(contexts);
     var options = new JButton("Options");
-    options.addActionListener(e -> optionsMenu().show(options, 0, options.getHeight()));
+    options.addActionListener(e -> optionsMenu().showUnder(options));
     controls.add(options);
     controls.add(refresh);
     var export = new JButton("Export");
     export.addActionListener(e -> {
-      if (view != null) exportMenu().show(export, 0, export.getHeight());
+      if (view != null) exportMenu().showUnder(export);
     });
     controls.add(export);
     var saved = new JButton("Saved");
-    saved.addActionListener(e -> savedMenu().show(saved, 0, saved.getHeight()));
+    saved.addActionListener(e -> savedMenu().showUnder(saved));
     controls.add(saved);
     compare.setToolTipText("Show what was added and removed since a commit");
-    compare.addActionListener(e -> compareMenu().show(compare, 0, compare.getHeight()));
+    compare.addActionListener(e -> compareMenu().showUnder(compare));
     controls.add(compare);
     reset.addActionListener(e -> arrange(() -> page.lanes.reset()));
     reset.setVisible(false);
     controls.add(reset);
-    warnings.addActionListener(e -> warningsMenu().show(warnings, 0, warnings.getHeight()));
+    warnings.addActionListener(e -> warningsMenu().showUnder(warnings));
     controls.add(warnings);
     addZoom(controls);
     controls.add(new JBLabel("Find:"));
@@ -326,7 +326,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     LIBRARIES("Follow into Libraries with Attached Sources", false),
     JDK("Follow into the JDK", false),
     PREVIEW("Preview the Selected Call's Code (Space)", false),
-    FOLLOW_CARET("Select the Call at the Editor's Caret", false),
+    FOLLOW_CARET("Follow the Editor: Select the Call at Its Caret", false),
     OPEN_SELECTED("Open the Selected Call in the Editor", false);
 
     final String label;
@@ -343,15 +343,14 @@ final class DiagramPanel extends JPanel implements Disposable {
         .getBoolean("callseq.option." + option.name(), option.initially);
   }
 
-  private JPopupMenu optionsMenu() {
-    var menu = new JBPopupMenu();
+  private Menu optionsMenu() {
+    var menu = new Menu();
     for (var option : Option.values()) {
-      var item = new JCheckBoxMenuItem(option.label, isOn(option));
-      item.addActionListener(e -> set(option, item.isSelected()));
-      menu.add(item);
+      if (option == Option.PREVIEW) menu.addSeparator(); // from here on it is about the editor
+      menu.check(option.label, isOn(option), on -> set(option, on));
     }
     menu.addSeparator();
-    item(menu, "Show Times from a Profile (.jfr)…", () -> {
+    menu.item("Show Times from a Profile (.jfr)…", () -> {
       var descriptor = com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
           .createSingleFileDescriptor("jfr").withTitle("Profile")
           .withDescription("A Java Flight Recorder file, such as IntelliJ's profiler writes");
@@ -359,7 +358,7 @@ final class DiagramPanel extends JPanel implements Disposable {
       if (file != null) readProfile(file.toNioPath());
     });
     if (project.getUserData(PROFILE) != null) {
-      item(menu, "Stop Showing Times from " + project.getUserData(PROFILE).name, () -> {
+      menu.item("Stop Showing Times from " + project.getUserData(PROFILE).name, () -> {
         project.putUserData(PROFILE, null);
         refresh();
       });
@@ -406,7 +405,7 @@ final class DiagramPanel extends JPanel implements Disposable {
     controls.add(new InplaceButton("Zoom in", AllIcons.General.ZoomIn, e -> zoom(zoom * ZOOM_STEP)));
     var fit = new JButton("Fit");
     fit.addActionListener(e -> {
-      if (view != null) fitMenu().show(fit, 0, fit.getHeight());
+      if (view != null) fitMenu().showUnder(fit);
     });
     controls.add(fit);
     showMinimap.setSelected(PropertiesComponent.getInstance(project).getBoolean(MINIMAP_KEY, true));
@@ -432,10 +431,10 @@ final class DiagramPanel extends JPanel implements Disposable {
         .registerCustomShortcutSet(new CustomShortcutSet(shortcuts), this, this);
   }
 
-  private JPopupMenu fitMenu() {
-    var menu = new JBPopupMenu();
-    item(menu, "Fit Width", () -> fit(false));
-    item(menu, "Fit Whole Diagram", () -> fit(true));
+  private Menu fitMenu() {
+    var menu = new Menu();
+    menu.item("Fit Width", () -> fit(false));
+    menu.item("Fit Whole Diagram", () -> fit(true));
     return menu;
   }
 
@@ -764,7 +763,7 @@ final class DiagramPanel extends JPanel implements Disposable {
       }
       @Override public void popup(String name, MouseEvent event) {
         var menu = laneMenu(name);
-        if (menu.getComponentCount() > 0) menu.show(event.getComponent(), event.getX(), event.getY());
+        menu.show(event.getComponent(), event.getX(), event.getY());
       }
     }));
     scroll.validate(); // or there is nowhere to scroll to in a longer diagram
@@ -795,41 +794,41 @@ final class DiagramPanel extends JPanel implements Disposable {
   }
 
   /** The menu of a class name, or of the space beside them if null. */
-  JPopupMenu laneMenu(String name) {
-    var menu = new JBPopupMenu();
+  Menu laneMenu(String name) {
+    var menu = new Menu();
     if (name != null) {
       if (!name.equals(page.lanes.focus())) {
-        item(menu, "Focus on " + name, () -> arrange(() -> page.lanes.focus(name)));
+        menu.item("Focus on " + name, () -> arrange(() -> page.lanes.focus(name)));
       }
-      item(menu, "Hide " + name + ", Keep What It Calls", () -> arrange(() -> page.lanes.hide(name)));
+      menu.item("Hide " + name + ", Keep What It Calls", () -> arrange(() -> page.lanes.hide(name)));
       var names = diagram.lifelines();
       int lane = names.indexOf(name);
       if (lane > 1) {
-        item(menu, "Move Left", () -> arrange(() -> page.lanes.move(source, name, names.get(lane - 1))));
+        menu.item("Move Left", () -> arrange(() -> page.lanes.move(source, name, names.get(lane - 1))));
       }
       if (lane < names.size() - 1) {
         // Not past the hidden ones that may follow, which would seem to do nothing
-        item(menu, "Move Right",
+        menu.item("Move Right",
             () -> arrange(() -> page.lanes.move(source, names.get(lane + 1), name)));
       }
     }
     if (page.lanes.focus() != null || !page.lanes.hidden().isEmpty()) {
-      if (menu.getComponentCount() > 0) menu.addSeparator();
+      if (!menu.isEmpty()) menu.addSeparator();
       if (page.lanes.focus() != null) {
-        item(menu, "Stop Focusing on " + page.lanes.focus(), () -> arrange(() -> page.lanes.focus(null)));
+        menu.item("Stop Focusing on " + page.lanes.focus(), () -> arrange(() -> page.lanes.focus(null)));
       }
       for (var other : page.lanes.hidden()) {
-        item(menu, "Show " + other, () -> arrange(() -> page.lanes.unhide(other)));
+        menu.item("Show " + other, () -> arrange(() -> page.lanes.unhide(other)));
       }
     }
     return menu;
   }
 
   /** The likely mistakes with locks, each of which leads to the code that it is about. */
-  private JPopupMenu warningsMenu() {
-    var menu = new JBPopupMenu();
+  private Menu warningsMenu() {
+    var menu = new Menu();
     for (var warning : diagram.warnings()) {
-      item(menu, warning.text(), () -> {
+      menu.item(warning.text(), () -> {
         select(warning.path(), false);
         open(warning.site(), true);
       });
@@ -837,15 +836,15 @@ final class DiagramPanel extends JPanel implements Disposable {
     return menu;
   }
 
-  private JPopupMenu compareMenu() {
-    var menu = new JBPopupMenu();
+  private Menu compareMenu() {
+    var menu = new Menu();
     if (page.compared != null) {
-      item(menu, "Stop Comparing", () -> compareWith(null));
+      menu.item("Stop Comparing", () -> compareWith(null));
       menu.addSeparator();
     }
-    item(menu, "With the Last Commit", () -> compareWith("HEAD"));
-    item(menu, "With a Branch or Tag…", this::chooseBranch);
-    item(menu, "With Another Commit…", () -> {
+    menu.item("With the Last Commit", () -> compareWith("HEAD"));
+    menu.item("With a Branch or Tag…", this::chooseBranch);
+    menu.item("With Another Commit…", () -> {
       var commit = Messages.showInputDialog(project, "Commit, such as HEAD~3 or its hash:", "Compare",
           null);
       if (commit != null && !commit.isBlank()) compareWith(commit.strip());
@@ -880,9 +879,9 @@ final class DiagramPanel extends JPanel implements Disposable {
     });
   }
 
-  private JPopupMenu savedMenu() {
-    var menu = new JBPopupMenu();
-    item(menu, "Save This Diagram…", () -> {
+  private Menu savedMenu() {
+    var menu = new Menu();
+    menu.item("Save This Diagram…", () -> {
       var name = Messages.showInputDialog(project, "Name, which replaces a diagram that has it:",
           "Save Diagram", null, (page.savedAs == null) ? page.title : page.savedAs, null);
       if (name != null && !name.isBlank()) saveAs(name.strip());
@@ -890,18 +889,17 @@ final class DiagramPanel extends JPanel implements Disposable {
     var diagrams = SavedDiagrams.of(project);
     if (diagrams.names().isEmpty()) return menu;
     menu.addSeparator();
-    var delete = new JMenu("Delete");
     for (var name : diagrams.names()) {
-      item(menu, "Open " + name, () -> SequenceToolWindow.openSaved(project, name));
-      var entry = new JMenuItem(name);
-      entry.addActionListener(e -> {
+      menu.item("Open " + name, () -> SequenceToolWindow.openSaved(project, name));
+    }
+    menu.addSeparator();
+    var delete = menu.submenu("Delete");
+    for (var name : diagrams.names()) {
+      delete.item(name, () -> {
         diagrams.delete(name);
         status.setText("Deleted " + name + ".");
       });
-      delete.add(entry);
     }
-    menu.addSeparator();
-    menu.add(delete);
     return menu;
   }
 
@@ -924,20 +922,20 @@ final class DiagramPanel extends JPanel implements Disposable {
     if (page.savedAs != null) saveAs(page.savedAs);
   }
 
-  private JPopupMenu exportMenu() {
-    var menu = new JBPopupMenu();
-    item(menu, "Save as PNG…", () -> save("png", this::writePng));
-    item(menu, "Save as SVG…", () -> save("svg", this::writeSvg));
+  private Menu exportMenu() {
+    var menu = new Menu();
+    menu.item("Save as PNG…", () -> save("png", this::writePng));
+    menu.item("Save as SVG…", () -> save("svg", this::writeSvg));
     menu.addSeparator();
-    item(menu, "Copy as Mermaid", () -> copy(mermaid()));
-    item(menu, "Copy as Markdown", () -> copy("```mermaid\n" + mermaid() + "```\n"));
-    item(menu, "Save as Mermaid…", () -> save("mmd", this::writeMermaid));
+    menu.item("Copy as Mermaid", () -> copy(mermaid()));
+    menu.item("Copy as Markdown", () -> copy("```mermaid\n" + mermaid() + "```\n"));
+    menu.item("Save as Mermaid…", () -> save("mmd", this::writeMermaid));
     menu.addSeparator();
-    item(menu, "Copy as PlantUML", () -> {
+    menu.item("Copy as PlantUML", () -> {
       CopyPasteManager.getInstance().setContents(new StringSelection(plantUml()));
       status.setText("Copied.");
     });
-    item(menu, "Save as PlantUML…", () -> save("puml", this::writePlantUml));
+    menu.item("Save as PlantUML…", () -> save("puml", this::writePlantUml));
     return menu;
   }
 
@@ -1039,52 +1037,45 @@ final class DiagramPanel extends JPanel implements Disposable {
     if (call != null) menu(call).show(view, event.getX(), event.getY());
   }
 
-  JPopupMenu menu(Call call) {
+  Menu menu(Call call) {
     var name = call.className() + "." + call.methodName().replace("new ", "");
-    var menu = new JBPopupMenu();
-    item(menu, "Go to Method", () -> open(call.target(), true));
-    item(menu, "Go to Where It Is Called", () -> open(call.site(), true));
+    var menu = new Menu();
+    menu.item("Go to Method", () -> open(call.target(), true));
+    menu.item("Go to Where It Is Called", () -> open(call.site(), true));
     var method = ReadAction.computeBlocking(() -> Kotlin.method(call.target().getElement()));
     // One of the older code is not something to start from
     if (method != null && !call.path().startsWith(Comparison.GONE)
         && ReadAction.computeBlocking(() -> Kotlin.hasBody(method))) {
-      item(menu, "New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
-      item(menu, "Paths to Here", () -> SequenceToolWindow.open(project, method, true));
-      item(menu, "Go into It in This Tab", () -> visit(new Page(method, false)));
-      item(menu, "Paths to Here in This Tab", () -> visit(new Page(method, true)));
+      menu.item("New Diagram from Here", () -> SequenceToolWindow.open(project, method, false));
+      menu.item("Paths to Here", () -> SequenceToolWindow.open(project, method, true));
+      menu.item("Go into It in This Tab", () -> visit(new Page(method, false)));
+      menu.item("Paths to Here in This Tab", () -> visit(new Page(method, true)));
     }
     if (call.fold() != Fold.NONE) {
-      item(menu, call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
+      menu.item(call.fold() == Fold.OPEN ? "Collapse" : "Expand", () -> toggle(call));
     }
-    item(menu, page.notes.containsKey(call.path()) ? "Edit Note…" : "Add Note…", () -> {
-      var text = Messages.showMultilineInputDialog(project, "Clear it to remove the note.",
+    boolean noted = page.notes.containsKey(call.path());
+    menu.item(noted ? "Edit Note…" : "Add Note…", () -> {
+      var text = Messages.showMultilineInputDialog(project, "It is shown under the call.",
           "Note on " + name, page.notes.getOrDefault(call.path(), ""), null, null);
       if (text != null) annotate(call.path(), text);
     });
-    item(menu, "Highlight Every Call to " + name,
+    if (noted) menu.item("Remove Note", () -> annotate(call.path(), ""));
+    menu.item("Highlight Every Call to " + name,
         () -> find.setText(DiagramView.qualifiedName(call)));
     menu.addSeparator();
-    item(menu, "Hide " + name, () -> addHidden("^" + name.replace(".", "\\.") + "$"));
-    item(menu, "Hide Everything in " + call.className(),
+    menu.item("Hide " + name, () -> addHidden("^" + name.replace(".", "\\.") + "$"));
+    menu.item("Hide Everything in " + call.className(),
         () -> addHidden("^" + call.className() + "\\."));
     if (!call.implementations().isEmpty()) {
-      var submenu = new JMenu("Follow Implementation");
-      for (var implementation : call.implementations()) {
-        var entry = new JCheckBoxMenuItem(implementation.name(),
-            page.chosen.contains(implementation.qualifiedName()));
-        entry.addActionListener(e -> choose(call, implementation.qualifiedName()));
-        submenu.add(entry);
-      }
       menu.addSeparator();
-      menu.add(submenu);
+      var submenu = menu.submenu("Follow Implementation");
+      for (var implementation : call.implementations()) {
+        submenu.check(implementation.name(), page.chosen.contains(implementation.qualifiedName()),
+            on -> choose(call, implementation.qualifiedName()));
+      }
     }
     return menu;
-  }
-
-  private static void item(JPopupMenu menu, String text, Runnable action) {
-    var item = new JMenuItem(text);
-    item.addActionListener(e -> action.run());
-    menu.add(item);
   }
 
   /** Replaces the choice among a call's implementations, or clears it if already chosen. */
@@ -1123,8 +1114,8 @@ final class DiagramPanel extends JPanel implements Disposable {
       status.setText("That code no longer exists. Press Refresh.");
       return;
     }
-    new com.intellij.openapi.fileEditor.OpenFileDescriptor(project, file, range.getStartOffset())
-        .navigate(focus);
+    WriteIntentReadAction.run(() -> new com.intellij.openapi.fileEditor.OpenFileDescriptor(
+        project, file, range.getStartOffset()).navigate(focus));
   }
 
   DiagramView view() {
