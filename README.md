@@ -11,9 +11,9 @@ nothing has to run.
 | Terminal | Java | [`java/`](java) |
 | Terminal | Go | [`go/`](go) |
 
-[![Watch the demo of the IntelliJ plugin](docs/images/video.png)](docs/call-sequence.mp4)
+[![Watch the demo of the IntelliJ plugin](docs/images/video.png)](docs/call-sequence.mp4?raw=true)
 
-*A 6½-minute tour of the IntelliJ plugin, with narration.*
+*A 6½-minute tour of the IntelliJ plugin, with narration. Click to download it (9 MB).*
 
 ## What a diagram shows
 
